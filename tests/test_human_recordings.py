@@ -12,6 +12,7 @@ from dialogue_studio.human_recordings import (
     delete_human_recording,
     human_recording_text_changed,
     import_human_recording,
+    reuse_human_recording,
     set_utterance_audio_source,
     validate_human_recording_source,
 )
@@ -381,3 +382,30 @@ def test_tts_and_pronunciation_changes_do_not_stale_human_audio(
     assert utterance.status == "ready"
     assert utterance.audio_source_kind == "human_recording"
     assert utterance.audio_relative_path == original_path
+
+
+def test_generate_all_reuses_human_segment_and_reports_missing_file(
+    make_wav, tmp_path: Path
+) -> None:
+    project = DialogueProject.new()
+    utterance = project.utterances[0]
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    source = make_wav(tmp_path / "source.wav")
+    recording = import_human_recording(
+        project,
+        project_dir,
+        utterance.utterance_id,
+        source,
+        source.name,
+    )
+
+    reused = reuse_human_recording(project, project_dir, utterance.utterance_id)
+    assert reused.status == "ready"
+    assert reused.audio_relative_path == recording.normalized_relative_path
+
+    (project_dir / recording.normalized_relative_path).unlink()
+    with pytest.raises(HumanRecordingError, match=f"intervención {utterance.order}"):
+        reuse_human_recording(project, project_dir, utterance.utterance_id)
+    assert utterance.status == "error"
+    assert "grabación humana" in (utterance.error_message or "")

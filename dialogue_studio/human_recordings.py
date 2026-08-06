@@ -545,3 +545,43 @@ def human_recording_text_changed(utterance: Utterance) -> bool:
         return False
     current = hashlib.sha256(utterance.text.encode("utf-8")).hexdigest()
     return current != recording.written_text_sha256
+
+
+def reuse_human_recording(
+    project: DialogueProject,
+    project_dir: Path,
+    utterance_id: str,
+) -> Utterance:
+    """Verify and reuse a managed human segment without invoking any TTS backend."""
+
+    utterance = _utterance(project, utterance_id)
+    if utterance.audio_source_kind != "human_recording":
+        raise HumanRecordingError("La intervención no usa una grabación humana")
+    recording = utterance.human_recording
+    message = f"Falta la grabación humana normalizada de la intervención {utterance.order}"
+    valid = False
+    if recording is not None:
+        try:
+            normalized = safe_write_path(project_dir, recording.normalized_relative_path)
+            valid = (
+                normalized.is_file()
+                and not normalized.is_symlink()
+                and probe_wave(normalized).is_master_format
+                and sha256_file(normalized) == recording.normalized_sha256
+            )
+        except (OSError, RuntimeError, ValueError):
+            valid = False
+    if not valid or recording is None:
+        utterance.status = "error"
+        utterance.error_message = message
+        utterance.updated_at = utc_now()
+        project.touch()
+        raise HumanRecordingError(message)
+    utterance.audio_relative_path = recording.normalized_relative_path
+    utterance.duration_seconds = recording.duration_seconds
+    utterance.sha256 = recording.normalized_sha256
+    utterance.audio_fingerprint = recording.normalized_sha256
+    utterance.status = "ready"
+    utterance.error_message = None
+    utterance.updated_at = utc_now()
+    return utterance

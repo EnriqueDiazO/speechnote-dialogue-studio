@@ -4,11 +4,13 @@ from pathlib import Path
 
 import pytest
 
-from dialogue_studio.audio import probe_audio
+from dialogue_studio.audio import has_ffmpeg, probe_audio
+from dialogue_studio.human_recordings import import_human_recording
 from dialogue_studio.models import DialogueProject, SpeakerTTSConfig
 from dialogue_studio.qwen_client import QwenClientError, synthesize_qwen_text
 from dialogue_studio.service import (
     add_utterance,
+    build_master,
     generate_utterance,
     update_speaker_tts,
 )
@@ -72,6 +74,70 @@ def test_mixed_speechnote_and_qwen_segments_normalize_to_project_format(
         assert utterance.audio_fingerprint
         info = probe_audio(project_dir / utterance.audio_relative_path)
         assert info.is_master_format
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="FFmpeg no disponible")
+def test_mixed_human_speechnote_and_qwen_dialogue_assembles_without_resynthesis(
+    make_wav, tmp_path: Path
+) -> None:
+    project = DialogueProject.new()
+    first = project.utterances[0]
+    first.text = "Speech Note"
+    human = add_utterance(project, text="Grabación humana")
+    qwen = add_utterance(project, project.speakers[1].speaker_id, "Qwen simulado")
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    human_source = make_wav(tmp_path / "human.wav", duration=0.15, rate=44_100, channels=2)
+    import_human_recording(
+        project,
+        project_dir,
+        human.utterance_id,
+        human_source,
+        human_source.name,
+    )
+    qwen.tts_override = None
+    update_speaker_tts(
+        project,
+        project.speaker(qwen.speaker_id).speaker_id,
+        SpeakerTTSConfig(
+            provider="qwen",
+            voice_id="vivian",
+            language="spanish",
+        ),
+    )
+    calls: list[str] = []
+
+    def speech(_model, _text, output, _root, **_kwargs):
+        calls.append("speechnote")
+        make_wav(output, duration=0.1)
+
+    def fake_qwen(_voice, _text, _language, _options, output):
+        calls.append("qwen")
+        make_wav(output, duration=0.1, rate=24_000)
+
+    generate_utterance(
+        project,
+        project_dir,
+        first.utterance_id,
+        tmp_path,
+        synthesizer=speech,
+        qwen_synthesizer=fake_qwen,
+    )
+    generate_utterance(
+        project,
+        project_dir,
+        qwen.utterance_id,
+        tmp_path,
+        synthesizer=speech,
+        qwen_synthesizer=fake_qwen,
+    )
+
+    destination, info = build_master(project, project_dir)
+
+    assert calls == ["speechnote", "qwen"]
+    assert destination.is_file()
+    assert info.is_master_format
+    assert info.duration_seconds == pytest.approx(1.65, abs=0.01)
 
 
 class FakeQwenClient:

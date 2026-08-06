@@ -29,6 +29,7 @@ from .human_recordings import (
     delete_human_recording,
     human_recording_text_changed,
     import_human_recording_bytes,
+    reuse_human_recording,
     set_utterance_audio_source,
 )
 from .models import (
@@ -1662,9 +1663,29 @@ def _run_generation(
             utterance = next(
                 item for item in project.utterances if item.utterance_id == utterance_id
             )
-            output_paths = prepare_generation_paths(directory, utterance, paths.root)
             voice = project.speaker(utterance.speaker_id)
             tts = effective_tts_config(project, utterance)
+            if utterance.audio_source_kind == "human_recording":
+                progress.progress(
+                    (index - 1) / total,
+                    text=(
+                        f"Intervención {index} de {total} · {voice.name} · "
+                        "reutilizando grabación humana"
+                    ),
+                )
+                try:
+                    reuse_human_recording(project, directory, utterance_id)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    failures += 1
+                    st.error(f"Intervención {utterance.order}: {exc}")
+                finally:
+                    store.save(project, directory)
+                progress.progress(
+                    index / total,
+                    text=f"Intervención {index} de {total} completada",
+                )
+                continue
+            output_paths = prepare_generation_paths(directory, utterance, paths.root)
             progress.progress(
                 (index - 1) / total,
                 text=(
@@ -2345,13 +2366,19 @@ def _render_global_actions(
         item.utterance_id
         for item in project.utterances
         if item.status in {"draft", "stale", "error"}
-        and item.text.strip()
-        and effective_tts_config(project, item).voice_id
+        and (
+            item.audio_source_kind == "human_recording"
+            or (
+                item.text.strip()
+                and effective_tts_config(project, item).voice_id
+            )
+        )
     ]
     all_nonempty = [
         item.utterance_id
         for item in project.utterances
-        if item.text.strip() and effective_tts_config(project, item).voice_id
+        if item.audio_source_kind == "human_recording"
+        or (item.text.strip() and effective_tts_config(project, item).voice_id)
     ]
     can_generate_all = len(all_nonempty) == len(project.utterances) and bool(all_nonempty)
 
@@ -2360,9 +2387,13 @@ def _render_global_actions(
             item for item in project.utterances if item.utterance_id in utterance_ids
         ]
         return all(
-            capabilities.qwen_available
-            if effective_tts_config(project, item).provider == "qwen"
-            else capabilities.speechnote_available
+            True
+            if item.audio_source_kind == "human_recording"
+            else (
+                capabilities.qwen_available
+                if effective_tts_config(project, item).provider == "qwen"
+                else capabilities.speechnote_available
+            )
             for item in selected
         )
 
@@ -2372,7 +2403,7 @@ def _render_global_actions(
         type="primary",
         disabled=(
             not pending
-            or not capabilities.can_synthesize
+            or capabilities.has_active_synthesis
             or not providers_available(pending)
         ),
         use_container_width=True,
@@ -2383,7 +2414,7 @@ def _render_global_actions(
         "Generar todas",
         disabled=(
             not can_generate_all
-            or not capabilities.can_synthesize
+            or capabilities.has_active_synthesis
             or not providers_available(all_nonempty)
         ),
         use_container_width=True,

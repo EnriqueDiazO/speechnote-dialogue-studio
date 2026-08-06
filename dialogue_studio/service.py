@@ -602,6 +602,19 @@ def prepare_generation_paths(
 
 def build_master(project: DialogueProject, project_dir: Path) -> tuple[Path, AudioInfo]:
     project.validate(require_utterance=True)
+    unavailable_human = [
+        item.order
+        for item in project.utterances
+        if item.audio_source_kind == "human_recording"
+        and (
+            item.status != "ready"
+            or item.human_recording is None
+            or not item.audio_relative_path
+        )
+    ]
+    if unavailable_human:
+        numbers = ", ".join(str(number) for number in unavailable_human)
+        raise ValueError(f"Falta la grabación humana normalizada: intervención {numbers}")
     unavailable = [item.order for item in project.utterances if item.status != "ready"]
     if unavailable:
         numbers = ", ".join(str(number) for number in unavailable)
@@ -612,6 +625,11 @@ def build_master(project: DialogueProject, project_dir: Path) -> tuple[Path, Aud
             raise ValueError(f"La intervención {utterance.order} no tiene audio")
         path = safe_write_path(project_dir, utterance.audio_relative_path)
         if not path.is_file():
+            if utterance.audio_source_kind == "human_recording":
+                raise ValueError(
+                    "Falta la grabación humana normalizada de la intervención "
+                    f"{utterance.order}"
+                )
             raise ValueError(f"Ruta de audio no segura en la intervención {utterance.order}")
         paths.append(path)
     token = uuid4().hex[:10]
