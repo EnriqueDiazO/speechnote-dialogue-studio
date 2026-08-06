@@ -22,6 +22,7 @@ from dialogue_studio.export import (
     is_mp3_file,
     prepare_individual_mp3,
 )
+from dialogue_studio.human_recordings import import_human_recording
 from dialogue_studio.models import DialogueProject
 from dialogue_studio.service import duplicate_utterance, move_utterance
 from dialogue_studio.storage import deterministic_json
@@ -68,14 +69,14 @@ def test_portable_zip_manifest_scripts_and_deterministic_order(make_wav, tmp_pat
         assert names == sorted(names)
         assert "speech-dialogue-project/project.json" in names
         assert "speech-dialogue-project/manifest.json" in names
-        assert "speech-dialogue-project/audio/dialogue.wav" in names
+        assert "speech-dialogue-project/exports/dialogue.wav" in names
         assert "speech-dialogue-project/script/dialogue.txt" in names
-        assert len([name for name in names if "/audio/segments/" in name]) == 3
+        assert len([name for name in names if "/audio/generated/" in name]) == 3
         portable = json.loads(archive.read("speech-dialogue-project/project.json"))
         assert portable["utterances"][0]["written_text"] == project.utterances[0].text
         assert portable["utterances"][0]["spoken_text"] == "Texto hablado derivado"
         assert all(
-            item["audio_relative_path"].startswith("audio/segments/")
+            item["audio_relative_path"].startswith("audio/generated/")
             for item in portable["utterances"]
         )
         assert str(tmp_path) not in archive.read("speech-dialogue-project/manifest.json").decode()
@@ -114,8 +115,65 @@ def test_zip_without_audio_marks_pending_and_keeps_script(make_wav, tmp_path: Pa
     with zipfile.ZipFile(destination) as archive:
         names = archive.namelist()
         assert "speech-dialogue-project/script/dialogue.txt" in names
-        assert "speech-dialogue-project/audio/dialogue.wav" not in names
-        assert not any("/audio/segments/" in name for name in names)
+        assert "speech-dialogue-project/exports/dialogue.wav" not in names
+        assert not any("/audio/generated/" in name for name in names)
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="FFmpeg no disponible")
+def test_portable_zip_includes_only_referenced_human_files_and_reopens(
+    make_wav, tmp_path: Path
+) -> None:
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    project, master = _ready_project(make_wav, project_dir)
+    utterance = project.utterances[0]
+    unreferenced_generated = project_dir / utterance.audio_relative_path
+    source = make_wav(tmp_path / "human-source.wav", duration=0.12, rate=24_000, channels=2)
+    recording = import_human_recording(
+        project,
+        project_dir,
+        utterance.utterance_id,
+        source,
+        "toma externa.wav",
+    )
+    destination = project_dir / "exports" / "human.zip"
+
+    _, manifest = export_project_zip(
+        project,
+        project_dir,
+        destination,
+        master_wav=master,
+    )
+
+    assert manifest["human_recordings"] == [
+        {
+            "utterance_id": utterance.utterance_id,
+            "original_filename": "toma externa.wav",
+            "original_sha256": recording.original_sha256,
+            "normalized_sha256": recording.normalized_sha256,
+            "duration_seconds": recording.duration_seconds,
+        }
+    ]
+    extracted = tmp_path / "extracted"
+    with zipfile.ZipFile(destination) as archive:
+        names = archive.namelist()
+        assert f"speech-dialogue-project/{recording.original_relative_path}" in names
+        assert f"speech-dialogue-project/{recording.normalized_relative_path}" in names
+        assert not any(name.endswith(".partial") for name in names)
+        assert not any(unreferenced_generated.name in name for name in names)
+        archive.extractall(extracted)
+        assert str(tmp_path) not in archive.read(
+            "speech-dialogue-project/project.json"
+        ).decode()
+
+    portable_dir = extracted / "speech-dialogue-project"
+    portable = DialogueProject.from_dict(
+        json.loads((portable_dir / "project.json").read_text(encoding="utf-8"))
+    )
+    reopened = portable.utterances[0].human_recording
+    assert reopened is not None
+    assert (portable_dir / reopened.original_relative_path).is_file()
+    assert (portable_dir / reopened.normalized_relative_path).is_file()
 
 
 def test_individual_wav_reuses_only_the_selected_segment(make_wav, tmp_path: Path) -> None:

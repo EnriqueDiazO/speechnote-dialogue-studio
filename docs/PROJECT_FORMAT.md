@@ -91,18 +91,24 @@ speech-dialogue-project/
 ├── manifest.json
 ├── README.md
 ├── audio/
-│   ├── segments/
-│   ├── dialogue.wav
+│   ├── generated/
+│   └── human/
+│       ├── original/
+│       └── normalized/
+├── exports/
+│   ├── dialogue.wav       # sólo si se construyó
 │   └── dialogue.mp3       # sólo si se generó
 └── script/
     ├── dialogue.txt
     └── dialogue.md
 ```
 
-El `project.json` interno remapea los segmentos a `audio/segments/`. `manifest.json` registra el
+El `project.json` interno remapea los segmentos TTS a `audio/generated/` y conserva las rutas
+humanas administradas. `manifest.json` registra el
 formato, versión, proyecto, perfil y reglas de pronunciación, voces, intervenciones, pausa y la
 lista de archivos. Los guiones conservan el texto escrito; la metadata conserva también el texto
 hablado derivado. Cada entrada de
 archivo incluye `path`, `role`, `size`, `sha256`, `media_type` y `duration_seconds` cuando aplica.
+También incluye `human_recordings` con la intervención, nombre original, hashes y duración.
 El orden y las marcas internas del ZIP son deterministas; no se incluyen modelos de voz ni
-archivos externos al proyecto.
+archivos externos, no referenciados o `.partial` del proyecto.

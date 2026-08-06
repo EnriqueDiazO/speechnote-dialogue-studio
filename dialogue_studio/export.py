@@ -187,8 +187,8 @@ def render_export_readme(project: DialogueProject) -> str:
         f"{voices}\n\n"
         "Los audios se generaron localmente mediante los proveedores configurados. "
         "El ZIP no contiene "
-        "modelos de voz. Reproduce `audio/dialogue.wav` o, si existe, "
-        "`audio/dialogue.mp3`.\n"
+        "modelos de voz. Reproduce `exports/dialogue.wav` o, si existe, "
+        "`exports/dialogue.mp3`.\n"
     )
 
 
@@ -207,6 +207,17 @@ def build_manifest(
         if utterance.utterance_id not in ready_ids
     ]
     project_data = project.to_dict()
+    human_recordings = [
+        {
+            "utterance_id": utterance.utterance_id,
+            "original_filename": utterance.human_recording.original_filename,
+            "original_sha256": utterance.human_recording.original_sha256,
+            "normalized_sha256": utterance.human_recording.normalized_sha256,
+            "duration_seconds": utterance.human_recording.duration_seconds,
+        }
+        for utterance in project.utterances
+        if utterance.human_recording is not None
+    ]
     return {
         "format": "speechnote-dialogue-studio-project",
         "schema_version": project.schema_version,
@@ -222,6 +233,7 @@ def build_manifest(
         "ready_utterance_ids": ready_ids,
         "pending_utterance_ids": pending_ids,
         "pause_ms": project.pause_ms,
+        "human_recordings": human_recordings,
         "files": sorted(files, key=lambda item: item["path"]),
     }
 
@@ -261,10 +273,57 @@ def export_project_zip(
     sources: dict[str, Path] = {}
     entries: list[dict[str, Any]] = []
     for utterance in portable.utterances:
+        recording = utterance.human_recording
+        if recording is not None:
+            human_sources = (
+                (
+                    recording.original_relative_path,
+                    "human-original",
+                    recording.original_sha256,
+                    None,
+                ),
+                (
+                    recording.normalized_relative_path,
+                    "human-normalized",
+                    recording.normalized_sha256,
+                    recording.duration_seconds,
+                ),
+            )
+            for archive_relative, role, expected_hash, duration in human_sources:
+                try:
+                    source = _safe_source(project_dir / archive_relative, project_dir)
+                except (OSError, ValueError) as exc:
+                    raise ValueError(
+                        "No se puede exportar la grabación humana de la intervención "
+                        f"{utterance.order}: falta {archive_relative}"
+                    ) from exc
+                if sha256_file(source) != expected_hash:
+                    raise ValueError(
+                        "No se puede exportar la grabación humana de la intervención "
+                        f"{utterance.order}: el hash no coincide"
+                    )
+                sources[archive_relative] = source
+                entries.append(
+                    _file_entry(
+                        archive_relative,
+                        role,
+                        source=source,
+                        duration_seconds=duration,
+                    )
+                )
         if utterance.status != "ready" or not utterance.audio_relative_path:
             utterance.audio_relative_path = None
             utterance.duration_seconds = None
             utterance.sha256 = None
+            continue
+        if utterance.audio_source_kind == "human_recording":
+            if recording is None or utterance.audio_relative_path != (
+                recording.normalized_relative_path
+            ):
+                raise ValueError(
+                    "La intervención humana activa no referencia su WAV normalizado: "
+                    f"{utterance.order}"
+                )
             continue
         try:
             source = _safe_source(project_dir / utterance.audio_relative_path, project_dir)
@@ -275,7 +334,7 @@ def export_project_zip(
             utterance.status = "error"
             utterance.error_message = "El audio no estaba disponible al exportar"
             continue
-        archive_relative = f"audio/segments/{utterance.order:03d}-{utterance.utterance_id}.wav"
+        archive_relative = f"audio/generated/{utterance.order:03d}-{utterance.utterance_id}.wav"
         utterance.audio_relative_path = archive_relative
         sources[archive_relative] = source
         entries.append(
@@ -302,10 +361,10 @@ def export_project_zip(
     )
     if master_wav is not None:
         source = _safe_source(master_wav, project_dir)
-        sources["audio/dialogue.wav"] = source
+        sources["exports/dialogue.wav"] = source
         entries.append(
             _file_entry(
-                "audio/dialogue.wav",
+                "exports/dialogue.wav",
                 "master",
                 source=source,
                 duration_seconds=probe_audio(source).duration_seconds,
@@ -313,10 +372,10 @@ def export_project_zip(
         )
     if master_mp3 is not None:
         source = _safe_source(master_mp3, project_dir)
-        sources["audio/dialogue.mp3"] = source
+        sources["exports/dialogue.mp3"] = source
         entries.append(
             _file_entry(
-                "audio/dialogue.mp3",
+                "exports/dialogue.mp3",
                 "master-mp3",
                 source=source,
                 duration_seconds=probe_audio(source).duration_seconds,
