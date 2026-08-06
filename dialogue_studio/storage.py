@@ -65,6 +65,8 @@ class ProjectStore:
             "audio/normalized",
             "audio/human/original",
             "audio/human/normalized",
+            "audio/ambient/original",
+            "audio/ambient/normalized",
             "exports",
         ):
             safe_write_path(directory, relative).mkdir(mode=0o700, parents=True)

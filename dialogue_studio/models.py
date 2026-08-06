@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 from .pronunciation import PronunciationProfile, PronunciationRule
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 UTTERANCE_STATES = {"draft", "generating", "ready", "error", "stale"}
 RECOVERABLE_SYNTHESIS_MESSAGE = (
     "La síntesis anterior no terminó. Puedes editar o regenerar esta intervención."
@@ -19,6 +19,16 @@ TTSProvider = Literal["speechnote", "qwen"]
 TTS_PROVIDERS = {"speechnote", "qwen"}
 AudioSourceKind = Literal["speechnote", "qwen", "human_recording"]
 AUDIO_SOURCE_KINDS = {"speechnote", "qwen", "human_recording"}
+AmbientLoopMode = Literal["once", "loop", "trim"]
+AMBIENT_LOOP_MODES = {"once", "loop", "trim"}
+DEFAULT_AMBIENT_GAIN_DB = -24.0
+MIN_AMBIENT_GAIN_DB = -36.0
+MAX_AMBIENT_GAIN_DB = -12.0
+DEFAULT_DUCKING_REDUCTION_DB = 12.0
+DEFAULT_DUCKING_ATTACK_MS = 20.0
+DEFAULT_DUCKING_RELEASE_MS = 400.0
+DEFAULT_AMBIENT_FADE_SECONDS = 0.5
+DEFAULT_AMBIENT_CROSSFADE_SECONDS = 0.1
 
 
 @dataclass
@@ -233,6 +243,127 @@ class HumanRecording:
             raise ValueError("Los metadatos de la grabación están incompletos")
 
 
+@dataclass(frozen=True)
+class AmbientTrack:
+    """One portable project-level background track and its mix policy."""
+
+    enabled: bool
+    original_filename: str
+    original_relative_path: str
+    normalized_relative_path: str
+    original_sha256: str
+    normalized_sha256: str
+    duration_seconds: float
+    loop_mode: AmbientLoopMode
+    start_offset_seconds: float
+    gain_db: float
+    ducking_enabled: bool
+    ducking_reduction_db: float
+    attack_ms: float
+    release_ms: float
+    fade_in_seconds: float
+    fade_out_seconds: float
+    limiter_enabled: bool
+    crossfade_seconds: float
+    media_type: str
+    original_size_bytes: int
+    original_codec: str
+    original_sample_rate: int
+    original_channels: int
+    imported_at: str
+
+    @classmethod
+    def from_dict(cls, data: object) -> AmbientTrack | None:
+        if not isinstance(data, dict):
+            return None
+        return cls(
+            enabled=bool(data.get("enabled", True)),
+            original_filename=str(data.get("original_filename", "")),
+            original_relative_path=str(data.get("original_relative_path", "")),
+            normalized_relative_path=str(data.get("normalized_relative_path", "")),
+            original_sha256=str(data.get("original_sha256", "")),
+            normalized_sha256=str(data.get("normalized_sha256", "")),
+            duration_seconds=float(data.get("duration_seconds", 0)),
+            loop_mode=str(data.get("loop_mode", "loop")),  # type: ignore[arg-type]
+            start_offset_seconds=float(data.get("start_offset_seconds", 0)),
+            gain_db=float(data.get("gain_db", DEFAULT_AMBIENT_GAIN_DB)),
+            ducking_enabled=bool(data.get("ducking_enabled", True)),
+            ducking_reduction_db=float(
+                data.get("ducking_reduction_db", DEFAULT_DUCKING_REDUCTION_DB)
+            ),
+            attack_ms=float(data.get("attack_ms", DEFAULT_DUCKING_ATTACK_MS)),
+            release_ms=float(data.get("release_ms", DEFAULT_DUCKING_RELEASE_MS)),
+            fade_in_seconds=float(
+                data.get("fade_in_seconds", DEFAULT_AMBIENT_FADE_SECONDS)
+            ),
+            fade_out_seconds=float(
+                data.get("fade_out_seconds", DEFAULT_AMBIENT_FADE_SECONDS)
+            ),
+            limiter_enabled=bool(data.get("limiter_enabled", True)),
+            crossfade_seconds=float(
+                data.get("crossfade_seconds", DEFAULT_AMBIENT_CROSSFADE_SECONDS)
+            ),
+            media_type=str(data.get("media_type", "application/octet-stream")),
+            original_size_bytes=int(data.get("original_size_bytes", 0)),
+            original_codec=str(data.get("original_codec", "")),
+            original_sample_rate=int(data.get("original_sample_rate", 0)),
+            original_channels=int(data.get("original_channels", 0)),
+            imported_at=str(data.get("imported_at", "")),
+        )
+
+    def validate(self) -> None:
+        if (
+            not self.original_filename
+            or self.original_filename in {".", ".."}
+            or "/" in self.original_filename
+            or "\\" in self.original_filename
+            or "\x00" in self.original_filename
+        ):
+            raise ValueError("El nombre original de la pista ambiental no es válido")
+        validate_relative_path(self.original_relative_path)
+        validate_relative_path(self.normalized_relative_path)
+        if not PurePosixPath(self.original_relative_path).is_relative_to(
+            PurePosixPath("audio/ambient/original")
+        ):
+            raise ValueError("La pista original debe estar en audio/ambient/original")
+        if not PurePosixPath(self.normalized_relative_path).is_relative_to(
+            PurePosixPath("audio/ambient/normalized")
+        ):
+            raise ValueError("La pista normalizada debe estar en audio/ambient/normalized")
+        if self.original_relative_path.endswith(".partial") or (
+            self.normalized_relative_path.endswith(".partial")
+        ):
+            raise ValueError("Una pista ambiental activa no puede usar archivos .partial")
+        _validate_sha256(self.original_sha256, "original_sha256")
+        _validate_sha256(self.normalized_sha256, "normalized_sha256")
+        if self.duration_seconds <= 0:
+            raise ValueError("La pista ambiental necesita una duración positiva")
+        if self.loop_mode not in AMBIENT_LOOP_MODES:
+            raise ValueError(f"Modo de pista ambiental desconocido: {self.loop_mode}")
+        if self.start_offset_seconds < 0:
+            raise ValueError("El inicio de la pista ambiental no puede ser negativo")
+        if not MIN_AMBIENT_GAIN_DB <= self.gain_db <= MAX_AMBIENT_GAIN_DB:
+            raise ValueError("La ganancia ambiental debe estar entre -36 y -12 dB")
+        if not 0 <= self.ducking_reduction_db <= 36:
+            raise ValueError("La reducción de ducking debe estar entre 0 y 36 dB")
+        if not 0.01 <= self.attack_ms <= 2000:
+            raise ValueError("Attack debe estar entre 0.01 y 2000 ms")
+        if not 0.01 <= self.release_ms <= 9000:
+            raise ValueError("Release debe estar entre 0.01 y 9000 ms")
+        if not 0 <= self.fade_in_seconds <= 30 or not 0 <= self.fade_out_seconds <= 30:
+            raise ValueError("Los fades deben estar entre 0 y 30 segundos")
+        if not 0 <= self.crossfade_seconds <= 10:
+            raise ValueError("El crossfade debe estar entre 0 y 10 segundos")
+        if not self.media_type.startswith("audio/"):
+            raise ValueError("El tipo de medio ambiental debe ser audio")
+        if self.original_size_bytes <= 0:
+            raise ValueError("La pista ambiental no puede estar vacía")
+        if self.original_sample_rate <= 0 or self.original_channels <= 0:
+            raise ValueError("El formato original de la pista ambiental no es válido")
+        if not self.original_codec or not self.imported_at:
+            raise ValueError("Los metadatos de la pista ambiental están incompletos")
+
+
 @dataclass
 class SpeakerProfile:
     speaker_id: str
@@ -397,6 +528,7 @@ class DialogueProject:
         default_factory=PronunciationProfile
     )
     pronunciation_rules: list[PronunciationRule] = field(default_factory=list)
+    ambient_track: AmbientTrack | None = None
 
     @classmethod
     def new(cls, title: str = "Diálogo sin título") -> DialogueProject:
@@ -482,6 +614,7 @@ class DialogueProject:
                 for item in data.get("pronunciation_rules", [])
                 if isinstance(item, dict)
             ],
+            ambient_track=AmbientTrack.from_dict(data.get("ambient_track")),
         )
         if version < 2:
             for utterance in project.utterances:
@@ -547,6 +680,8 @@ class DialogueProject:
             rule.validate()
             if rule.scope != "project":
                 raise ValueError("Las reglas del proyecto necesitan alcance project")
+        if self.ambient_track is not None:
+            self.ambient_track.validate()
         if require_utterance and not self.utterances:
             raise ValueError("Se necesita al menos una intervención para exportar")
 

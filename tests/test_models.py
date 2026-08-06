@@ -5,6 +5,7 @@ from uuid import UUID
 import pytest
 
 from dialogue_studio.models import (
+    AmbientTrack,
     DialogueProject,
     HumanRecording,
     SpeakerTTSConfig,
@@ -128,6 +129,62 @@ def test_human_recording_is_a_neutral_validated_audio_source() -> None:
 def test_human_recording_rejects_nonportable_paths(field: str, value: str) -> None:
     with pytest.raises(ValueError):
         _human_recording(**{field: value}).validate()
+
+
+def _ambient_track(**changes) -> AmbientTrack:
+    values = {
+        "enabled": True,
+        "original_filename": "biblioteca.ogg",
+        "original_relative_path": "audio/ambient/original/ambient-id.ogg",
+        "normalized_relative_path": "audio/ambient/normalized/ambient-id.wav",
+        "original_sha256": "d" * 64,
+        "normalized_sha256": "e" * 64,
+        "duration_seconds": 30.0,
+        "loop_mode": "loop",
+        "start_offset_seconds": 0.0,
+        "gain_db": -24.0,
+        "ducking_enabled": True,
+        "ducking_reduction_db": 12.0,
+        "attack_ms": 20.0,
+        "release_ms": 400.0,
+        "fade_in_seconds": 0.5,
+        "fade_out_seconds": 0.5,
+        "limiter_enabled": True,
+        "crossfade_seconds": 0.1,
+        "media_type": "audio/ogg",
+        "original_size_bytes": 2048,
+        "original_codec": "vorbis",
+        "original_sample_rate": 44_100,
+        "original_channels": 2,
+        "imported_at": "2026-08-06T18:00:00+00:00",
+    }
+    return AmbientTrack(**{**values, **changes})
+
+
+def test_ambient_track_is_project_level_portable_and_validated() -> None:
+    project = DialogueProject.new()
+    project.ambient_track = _ambient_track()
+
+    project.validate()
+    loaded = DialogueProject.from_dict(project.to_dict())
+
+    assert loaded.ambient_track == project.ambient_track
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("original_relative_path", "/tmp/ambient.wav"),
+        ("normalized_relative_path", "audio/ambient/../../ambient.wav"),
+        ("loop_mode", "random"),
+        ("gain_db", -40.0),
+        ("gain_db", -6.0),
+        ("start_offset_seconds", -1.0),
+    ),
+)
+def test_ambient_track_rejects_unsafe_paths_and_mix_settings(field: str, value) -> None:
+    with pytest.raises(ValueError):
+        _ambient_track(**{field: value}).validate()
 
 
 def test_text_speaker_and_voice_changes_mark_ready_audio_stale() -> None:

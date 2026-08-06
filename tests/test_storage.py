@@ -136,7 +136,7 @@ def test_schema_one_project_migrates_in_memory_with_effective_audio_source(
 
     loaded = store.load(directory)
 
-    assert loaded.schema_version == SCHEMA_VERSION == 2
+    assert loaded.schema_version == SCHEMA_VERSION == 3
     assert loaded.utterances[0].audio_source_kind == "qwen"
     assert project_file.read_text(encoding="utf-8") == original
 
