@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import struct
 import subprocess
 from pathlib import Path
 
@@ -68,6 +69,40 @@ def test_rejects_empty_and_undecodable_files(tmp_path: Path) -> None:
     invalid.write_bytes(b"esto no es audio")
     with pytest.raises(HumanRecordingError, match="No se pudo leer"):
         validate_human_recording_source(invalid, invalid.name)
+
+
+def test_rejects_nonfinite_samples_after_real_decoding(tmp_path: Path) -> None:
+    raw = tmp_path / "nonfinite.f32"
+    raw.write_bytes(struct.pack("<f", float("nan")) * 4_800)
+    source = tmp_path / "nonfinite.wav"
+    result = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "f32le",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-i",
+            str(raw),
+            "-c:a",
+            "pcm_f32le",
+            str(source),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if result.returncode != 0:
+        pytest.skip(f"FFmpeg no pudo crear WAV float: {result.stderr}")
+
+    with pytest.raises(HumanRecordingError, match="NaN o infinitas"):
+        validate_human_recording_source(source, source.name)
 
 
 def test_rejects_local_size_and_duration_limits(make_wav, tmp_path: Path) -> None:

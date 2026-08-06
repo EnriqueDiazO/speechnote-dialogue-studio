@@ -6,7 +6,8 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 import dialogue_studio.ui as ui
-from dialogue_studio.audio import AudioInfo
+from dialogue_studio.audio import AudioInfo, has_ffmpeg
+from dialogue_studio.human_recordings import import_human_recording
 from dialogue_studio.paths import AppPaths
 from dialogue_studio.qwen_gpu_safety import GpuSafetyPolicy
 from dialogue_studio.qwen_preview import QwenPreview
@@ -175,6 +176,47 @@ def test_human_recording_source_uses_file_import_and_disables_tts(
         "no activa el micrófono" in str(item.help).lower()
         for item in app.get("file_uploader")
     )
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="FFmpeg no disponible")
+def test_human_recording_downloads_distinguish_original_normalized_and_mp3(
+    monkeypatch, make_wav, tmp_path: Path
+) -> None:
+    paths = AppPaths(tmp_path / "Música")
+    monkeypatch.setattr(ui.AppPaths, "discover", classmethod(lambda cls: paths))
+    monkeypatch.setattr(ui, "system_diagnostics", lambda: _diagnostics(tts_available=False))
+    app = AppTest.from_file("app.py", default_timeout=30).run()
+    _button(app, "Guardar proyecto").click().run()
+    project = app.session_state.project
+    utterance = project.utterances[0]
+    directory = Path(app.session_state.project_dir)
+    source = make_wav(tmp_path / "original-humano.wav", rate=24_000, channels=2)
+    import_human_recording(
+        project,
+        directory,
+        utterance.utterance_id,
+        source,
+        source.name,
+    )
+    app.session_state.reset_project_widgets = True
+    app.run()
+
+    assert _keyed(
+        app.download_button,
+        f"human-original-{utterance.utterance_id}",
+    ).label == "Descargar original humano"
+    assert _keyed(
+        app.download_button,
+        f"human-normalized-{utterance.utterance_id}",
+    ).label == "Descargar WAV normalizado"
+    assert _keyed(
+        app.download_button,
+        f"intervention-export-wav-{utterance.utterance_id}",
+    ).label == "WAV normalizado"
+    assert _keyed(
+        app.button,
+        f"intervention-create-mp3-{utterance.utterance_id}",
+    ).label == "Crear MP3 derivado"
 
 
 def test_speechnote_refresh_preserves_last_seen_unassigned_voices_when_closed(
