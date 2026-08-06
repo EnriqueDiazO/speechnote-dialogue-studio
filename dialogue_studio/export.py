@@ -19,7 +19,6 @@ from .storage import atomic_write_text, deterministic_json
 
 ZIP_ROOT = PurePosixPath("speech-dialogue-project")
 INDIVIDUAL_EXPORT_ROOT = PurePosixPath("individual-exports")
-MIXED_MASTER_EXPORT_ROOT = PurePosixPath("mixed-master-exports")
 
 
 def individual_export_filename(
@@ -112,32 +111,6 @@ def prepare_individual_mp3(
     return destination, False
 
 
-def mixed_master_mp3_path(cache_root: Path, source_sha256: str) -> Path:
-    """Resolve the content-addressed cache path for a mixed master."""
-
-    digest = source_sha256.lower()
-    if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
-        raise ValueError("La huella del master mezclado no es válida")
-    return safe_write_path(cache_root, MIXED_MASTER_EXPORT_ROOT / f"{digest}.mp3")
-
-
-def prepare_mixed_master_mp3(
-    source_wav: Path,
-    cache_root: Path,
-) -> tuple[Path, bool]:
-    """Create or reuse an MP3 keyed only by the mixed WAV content."""
-
-    individual_wav_source(source_wav)
-    destination = mixed_master_mp3_path(cache_root, sha256_file(source_wav))
-    if is_mp3_file(destination):
-        return destination, True
-    info = export_mp3(source_wav, destination)
-    if info.codec != "mp3" or not is_mp3_file(destination):
-        destination.unlink(missing_ok=True)
-        raise AudioError("FFmpeg no produjo un master mezclado MP3 válido")
-    return destination, False
-
-
 def _safe_source(path: Path, project_dir: Path) -> Path:
     lexical_root = project_dir.absolute()
     cursor = path.absolute()
@@ -214,9 +187,8 @@ def render_export_readme(project: DialogueProject) -> str:
         f"{voices}\n\n"
         "Los audios se generaron localmente mediante los proveedores configurados. "
         "El ZIP no contiene "
-        "modelos de voz. `exports/master-voice.wav` conserva sólo la voz; "
-        "`exports/master-mixed.wav` y `exports/master-mixed.mp3`, cuando existen, "
-        "son derivados con la pista ambiental.\n"
+        "modelos de voz. Reproduce `exports/dialogue.wav` o, si existe, "
+        "`exports/dialogue.mp3`.\n"
     )
 
 
@@ -246,21 +218,6 @@ def build_manifest(
         for utterance in project.utterances
         if utterance.human_recording is not None
     ]
-    ambient = project.ambient_track
-    ambient_track = (
-        {
-            "enabled": ambient.enabled,
-            "original_filename": ambient.original_filename,
-            "original_sha256": ambient.original_sha256,
-            "normalized_sha256": ambient.normalized_sha256,
-            "duration_seconds": ambient.duration_seconds,
-            "loop_mode": ambient.loop_mode,
-            "gain_db": ambient.gain_db,
-            "ducking_enabled": ambient.ducking_enabled,
-        }
-        if ambient is not None
-        else None
-    )
     return {
         "format": "speechnote-dialogue-studio-project",
         "schema_version": project.schema_version,
@@ -277,7 +234,6 @@ def build_manifest(
         "pending_utterance_ids": pending_ids,
         "pause_ms": project.pause_ms,
         "human_recordings": human_recordings,
-        "ambient_track": ambient_track,
         "files": sorted(files, key=lambda item: item["path"]),
     }
 
@@ -299,8 +255,6 @@ def export_project_zip(
     *,
     master_wav: Path | None = None,
     master_mp3: Path | None = None,
-    mixed_wav: Path | None = None,
-    mixed_mp3: Path | None = None,
     allow_overwrite: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
     project.validate(require_utterance=True)
@@ -318,43 +272,6 @@ def export_project_zip(
     payloads: dict[str, bytes] = {}
     sources: dict[str, Path] = {}
     entries: list[dict[str, Any]] = []
-    ambient = portable.ambient_track
-    if ambient is not None:
-        ambient_sources = (
-            (
-                ambient.original_relative_path,
-                "ambient-original",
-                ambient.original_sha256,
-                None,
-            ),
-            (
-                ambient.normalized_relative_path,
-                "ambient-normalized",
-                ambient.normalized_sha256,
-                ambient.duration_seconds,
-            ),
-        )
-        for archive_relative, role, expected_hash, duration in ambient_sources:
-            try:
-                source = _safe_source(project_dir / archive_relative, project_dir)
-            except (OSError, ValueError) as exc:
-                raise ValueError(
-                    f"No se puede exportar la pista ambiental: falta {archive_relative}"
-                ) from exc
-            if sha256_file(source) != expected_hash:
-                raise ValueError(
-                    f"No se puede exportar la pista ambiental: el hash no coincide "
-                    f"para {archive_relative}"
-                )
-            sources[archive_relative] = source
-            entries.append(
-                _file_entry(
-                    archive_relative,
-                    role,
-                    source=source,
-                    duration_seconds=duration,
-                )
-            )
     for utterance in portable.utterances:
         recording = utterance.human_recording
         if recording is not None:
@@ -444,44 +361,22 @@ def export_project_zip(
     )
     if master_wav is not None:
         source = _safe_source(master_wav, project_dir)
-        sources["exports/master-voice.wav"] = source
+        sources["exports/dialogue.wav"] = source
         entries.append(
             _file_entry(
-                "exports/master-voice.wav",
-                "master-voice",
+                "exports/dialogue.wav",
+                "master",
                 source=source,
                 duration_seconds=probe_audio(source).duration_seconds,
             )
         )
     if master_mp3 is not None:
         source = _safe_source(master_mp3, project_dir)
-        sources["exports/master-voice.mp3"] = source
+        sources["exports/dialogue.mp3"] = source
         entries.append(
             _file_entry(
-                "exports/master-voice.mp3",
-                "master-voice-mp3",
-                source=source,
-                duration_seconds=probe_audio(source).duration_seconds,
-            )
-        )
-    if mixed_wav is not None:
-        source = _safe_source(mixed_wav, project_dir)
-        sources["exports/master-mixed.wav"] = source
-        entries.append(
-            _file_entry(
-                "exports/master-mixed.wav",
-                "master-mixed",
-                source=source,
-                duration_seconds=probe_audio(source).duration_seconds,
-            )
-        )
-    if mixed_mp3 is not None:
-        source = _safe_source(mixed_mp3, project_dir)
-        sources["exports/master-mixed.mp3"] = source
-        entries.append(
-            _file_entry(
-                "exports/master-mixed.mp3",
-                "master-mixed-mp3",
+                "exports/dialogue.mp3",
+                "master-mp3",
                 source=source,
                 duration_seconds=probe_audio(source).duration_seconds,
             )

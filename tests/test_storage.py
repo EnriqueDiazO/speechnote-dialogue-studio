@@ -5,12 +5,6 @@ from pathlib import Path
 
 import pytest
 
-from dialogue_studio.ambient import (
-    ambient_track_partials,
-    cleanup_ambient_track_partials,
-    import_ambient_track,
-)
-from dialogue_studio.audio import has_ffmpeg
 from dialogue_studio.human_recordings import import_human_recording
 from dialogue_studio.models import SCHEMA_VERSION, DialogueProject, SpeakerTTSConfig
 from dialogue_studio.paths import AppPaths, safe_write_path, slugify
@@ -142,7 +136,7 @@ def test_schema_one_project_migrates_in_memory_with_effective_audio_source(
 
     loaded = store.load(directory)
 
-    assert loaded.schema_version == SCHEMA_VERSION == 3
+    assert loaded.schema_version == SCHEMA_VERSION == 2
     assert loaded.utterances[0].audio_source_kind == "qwen"
     assert project_file.read_text(encoding="utf-8") == original
 
@@ -192,66 +186,3 @@ def test_interrupted_human_partials_are_never_loaded_and_can_be_cleaned(
     )
     assert cleanup_human_recording_partials(directory) == 2
     assert human_recording_partials(directory) == ()
-
-
-@pytest.mark.skipif(not has_ffmpeg(), reason="FFmpeg no disponible")
-def test_ambient_track_persists_and_reopens_with_only_relative_paths(
-    make_wav, tmp_path: Path
-) -> None:
-    store = ProjectStore(AppPaths(tmp_path / "Music"))
-    project = DialogueProject.new()
-    directory = store.save(project)
-    source = make_wav(tmp_path / "rain.wav", rate=24_000, channels=2)
-    ambient = import_ambient_track(project, directory, source, "lluvia.wav")
-    store.save(project, directory)
-
-    loaded = store.load(directory)
-    payload = (directory / "project.json").read_text(encoding="utf-8")
-
-    assert loaded.ambient_track == ambient
-    assert not Path(ambient.original_relative_path).is_absolute()
-    assert not Path(ambient.normalized_relative_path).is_absolute()
-    assert (directory / ambient.original_relative_path).is_file()
-    assert (directory / ambient.normalized_relative_path).is_file()
-    assert str(tmp_path) not in payload
-    assert not any(key in payload for key in ('"mixing"', '"previewing"', '"partial"'))
-
-
-def test_schema_two_project_opens_without_an_ambient_track(tmp_path: Path) -> None:
-    store = ProjectStore(AppPaths(tmp_path / "Music"))
-    project = DialogueProject.new()
-    data = project.to_dict()
-    data["schema_version"] = 2
-    data.pop("ambient_track", None)
-    directory = store.create_directory(project)
-    project_file = directory / "project.json"
-    original = deterministic_json(data)
-    project_file.write_text(original, encoding="utf-8")
-
-    loaded = store.load(directory)
-
-    assert loaded.schema_version == SCHEMA_VERSION == 3
-    assert loaded.ambient_track is None
-    assert project_file.read_text(encoding="utf-8") == original
-
-
-def test_interrupted_ambient_partials_are_not_active_and_can_be_cleaned(
-    tmp_path: Path,
-) -> None:
-    store = ProjectStore(AppPaths(tmp_path / "Music"))
-    project = DialogueProject.new()
-    directory = store.save(project)
-    original_partial = directory / "audio/ambient/original/orphan.ogg.partial"
-    normalized_partial = directory / "audio/ambient/normalized/orphan.wav.partial"
-    original_partial.write_bytes(b"partial")
-    normalized_partial.write_bytes(b"partial")
-
-    loaded = store.load(directory)
-
-    assert loaded.ambient_track is None
-    assert ambient_track_partials(directory) == (
-        normalized_partial,
-        original_partial,
-    )
-    assert cleanup_ambient_track_partials(directory) == 2
-    assert ambient_track_partials(directory) == ()
