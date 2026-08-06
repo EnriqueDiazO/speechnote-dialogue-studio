@@ -9,8 +9,10 @@ from dialogue_studio.audio import has_ffmpeg
 from dialogue_studio.human_recordings import (
     HumanRecordingError,
     HumanRecordingLimits,
+    import_human_recording,
     validate_human_recording_source,
 )
+from dialogue_studio.models import DialogueProject
 
 pytestmark = pytest.mark.skipif(not has_ffmpeg(), reason="FFmpeg no disponible")
 
@@ -82,3 +84,130 @@ def test_rejects_unsupported_or_unsafe_uploaded_names(
     source = make_wav(tmp_path / "source.wav")
     with pytest.raises(HumanRecordingError):
         validate_human_recording_source(source, name)
+
+
+def test_import_preserves_original_and_normalizes_with_uuid_paths(
+    make_wav, tmp_path: Path
+) -> None:
+    project = DialogueProject.new()
+    utterance = project.utterances[0]
+    utterance.text = "Texto de referencia"
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    source = make_wav(tmp_path / "mi-toma.wav", rate=24_000, channels=2)
+    source_bytes = source.read_bytes()
+
+    recording = import_human_recording(
+        project,
+        project_dir,
+        utterance.utterance_id,
+        source,
+        "mi-toma.wav",
+    )
+
+    managed_original = project_dir / recording.original_relative_path
+    managed_normalized = project_dir / recording.normalized_relative_path
+    assert source.read_bytes() == source_bytes == managed_original.read_bytes()
+    assert managed_normalized.is_file()
+    assert recording.original_filename == "mi-toma.wav"
+    assert "mi-toma" not in managed_original.name
+    assert recording.original_sha256 != recording.normalized_sha256
+    assert utterance.audio_source_kind == "human_recording"
+    assert utterance.audio_relative_path == recording.normalized_relative_path
+    assert utterance.status == "ready"
+    assert not list(project_dir.rglob("*.partial"))
+
+
+def test_import_publishes_explicit_partial_files_with_replace(
+    monkeypatch, make_wav, tmp_path: Path
+) -> None:
+    project = DialogueProject.new()
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    source = make_wav(tmp_path / "source.wav")
+    replacements: list[tuple[Path, Path]] = []
+    real_replace = __import__("os").replace
+
+    def tracked_replace(source_path, destination_path):
+        source_candidate = Path(source_path)
+        destination_candidate = Path(destination_path)
+        replacements.append((source_candidate, destination_candidate))
+        real_replace(source_candidate, destination_candidate)
+
+    monkeypatch.setattr("dialogue_studio.human_recordings.os.replace", tracked_replace)
+    import_human_recording(
+        project,
+        project_dir,
+        project.utterances[0].utterance_id,
+        source,
+        source.name,
+    )
+
+    published = [
+        pair
+        for pair in replacements
+        if pair[1].parent.is_relative_to(project_dir)
+        and pair[0].name.endswith(".partial")
+        and not pair[1].name.endswith(".partial")
+    ]
+    assert len(published) == 2
+
+
+def test_failed_replacement_keeps_previous_recording(make_wav, tmp_path: Path) -> None:
+    project = DialogueProject.new()
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    first = make_wav(tmp_path / "first.wav", duration=0.1)
+    previous = import_human_recording(
+        project,
+        project_dir,
+        project.utterances[0].utterance_id,
+        first,
+        first.name,
+    )
+    previous_paths = (
+        project_dir / previous.original_relative_path,
+        project_dir / previous.normalized_relative_path,
+    )
+    invalid = tmp_path / "invalid.mp3"
+    invalid.write_bytes(b"not audio")
+
+    with pytest.raises(HumanRecordingError):
+        import_human_recording(
+            project,
+            project_dir,
+            project.utterances[0].utterance_id,
+            invalid,
+            invalid.name,
+        )
+
+    assert project.utterances[0].human_recording == previous
+    assert all(path.is_file() for path in previous_paths)
+    assert not list(project_dir.rglob("*.partial"))
+
+
+def test_reimporting_identical_content_reuses_active_recording(
+    make_wav, tmp_path: Path
+) -> None:
+    project = DialogueProject.new()
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    source = make_wav(tmp_path / "source.wav")
+    first = import_human_recording(
+        project,
+        project_dir,
+        project.utterances[0].utterance_id,
+        source,
+        source.name,
+    )
+    second = import_human_recording(
+        project,
+        project_dir,
+        project.utterances[0].utterance_id,
+        source,
+        "mismo-contenido.wav",
+    )
+
+    assert second == first
+    assert len(list((project_dir / "audio/human/original").iterdir())) == 1
+    assert len(list((project_dir / "audio/human/normalized").iterdir())) == 1

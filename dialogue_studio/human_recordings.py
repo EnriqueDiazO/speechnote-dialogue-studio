@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,8 +13,11 @@ from array import array
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
-from .audio import AudioInfo, probe_audio
+from .audio import AudioInfo, normalize_audio, probe_audio, probe_wave, sha256_file
+from .models import DialogueProject, HumanRecording, utc_now
+from .paths import safe_write_path
 
 SUPPORTED_HUMAN_AUDIO_TYPES = {
     ".wav": "audio/wav",
@@ -58,6 +63,7 @@ class ValidatedHumanAudio:
 
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
+Normalizer = Callable[..., AudioInfo]
 
 
 def _safe_original_name(original_filename: str) -> tuple[str, str]:
@@ -200,3 +206,121 @@ def validate_human_recording_source(
         extension=extension,
         media_type=SUPPORTED_HUMAN_AUDIO_TYPES[extension],
     )
+
+
+def _managed_copy(source: Path, partial: Path) -> None:
+    if partial.exists() or partial.is_symlink():
+        raise HumanRecordingError("La ruta temporal de importación ya existe")
+    partial.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        with source.open("rb") as input_file, partial.open("xb") as output_file:
+            shutil.copyfileobj(input_file, output_file, length=1024 * 1024)
+            output_file.flush()
+            os.fsync(output_file.fileno())
+    except OSError as exc:
+        raise HumanRecordingError(f"No se pudo conservar la grabación original: {exc}") from exc
+
+
+def import_human_recording(
+    project: DialogueProject,
+    project_dir: Path,
+    utterance_id: str,
+    source: Path,
+    original_filename: str,
+    *,
+    limits: HumanRecordingLimits = DEFAULT_HUMAN_RECORDING_LIMITS,
+    runner: Runner = subprocess.run,
+    normalizer: Normalizer = normalize_audio,
+) -> HumanRecording:
+    """Validate and atomically associate one managed original and normalized WAV."""
+
+    utterance = next(
+        (item for item in project.utterances if item.utterance_id == utterance_id),
+        None,
+    )
+    if utterance is None:
+        raise HumanRecordingError("La intervención seleccionada ya no existe")
+    validated = validate_human_recording_source(
+        source,
+        original_filename,
+        limits=limits,
+        runner=runner,
+    )
+    original_digest = sha256_file(source)
+    if (
+        utterance.human_recording is not None
+        and utterance.human_recording.original_sha256 == original_digest
+    ):
+        return utterance.human_recording
+
+    token = str(uuid4())
+    original_relative = f"audio/human/original/{token}{validated.extension}"
+    normalized_relative = f"audio/human/normalized/{token}.wav"
+    original_final = safe_write_path(project_dir, original_relative)
+    normalized_final = safe_write_path(project_dir, normalized_relative)
+    original_partial = original_final.with_name(f"{original_final.name}.partial")
+    normalized_partial = normalized_final.with_name(f"{normalized_final.name}.partial")
+    created: list[Path] = []
+    try:
+        _managed_copy(source, original_partial)
+        if sha256_file(original_partial) != original_digest:
+            raise HumanRecordingError("La copia administrada no coincide con el archivo subido")
+        try:
+            normalized_info = normalizer(
+                original_partial,
+                normalized_partial,
+                runner=runner,
+                timeout=limits.validation_timeout_seconds,
+            )
+        except RuntimeError as exc:
+            raise HumanRecordingError(f"No se pudo normalizar la grabación: {exc}") from exc
+        try:
+            wave_info = probe_wave(normalized_partial)
+        except RuntimeError as exc:
+            raise HumanRecordingError(f"El WAV normalizado no es válido: {exc}") from exc
+        if not normalized_info.is_master_format or not wave_info.is_master_format:
+            raise HumanRecordingError("La normalización no produjo WAV PCM mono a 48000 Hz")
+        if normalized_info.duration_seconds <= 0 or wave_info.duration_seconds <= 0:
+            raise HumanRecordingError("La grabación normalizada quedó vacía")
+
+        normalized_digest = sha256_file(normalized_partial)
+        recording = HumanRecording(
+            original_filename=original_filename.strip(),
+            original_relative_path=original_relative,
+            normalized_relative_path=normalized_relative,
+            media_type=validated.media_type,
+            original_sha256=original_digest,
+            normalized_sha256=normalized_digest,
+            duration_seconds=wave_info.duration_seconds,
+            original_sample_rate=validated.info.sample_rate,
+            original_channels=validated.info.channels,
+            normalized_sample_rate=wave_info.sample_rate,
+            normalized_channels=wave_info.channels,
+            imported_at=utc_now(),
+            original_size_bytes=validated.size_bytes,
+            original_codec=validated.info.codec,
+            written_text_sha256=hashlib.sha256(utterance.text.encode("utf-8")).hexdigest(),
+        )
+        recording.validate()
+        if original_final.exists() or normalized_final.exists():
+            raise HumanRecordingError("Se detectó una colisión de archivos administrados")
+        os.replace(original_partial, original_final)
+        created.append(original_final)
+        os.replace(normalized_partial, normalized_final)
+        created.append(normalized_final)
+
+        utterance.audio_source_kind = "human_recording"
+        utterance.human_recording = recording
+        utterance.audio_relative_path = normalized_relative
+        utterance.duration_seconds = recording.duration_seconds
+        utterance.sha256 = recording.normalized_sha256
+        utterance.audio_fingerprint = recording.normalized_sha256
+        utterance.status = "ready"
+        utterance.error_message = None
+        utterance.updated_at = utc_now()
+        project.touch()
+        return recording
+    except Exception:
+        for path in (*created, original_partial, normalized_partial):
+            path.unlink(missing_ok=True)
+        raise
