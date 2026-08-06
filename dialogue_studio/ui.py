@@ -13,6 +13,16 @@ from uuid import uuid4
 import streamlit as st
 
 from . import __version__
+from .ambient import (
+    SUPPORTED_AMBIENT_AUDIO_TYPES,
+    AmbientTrackError,
+    ambient_track_partials,
+    cleanup_ambient_track_partials,
+    delete_ambient_track,
+    import_ambient_track_bytes,
+    mix_ambient_with_voice,
+    update_ambient_track,
+)
 from .audio import export_mp3, has_ffmpeg, probe_audio, probe_wave, sha256_file
 from .export import (
     export_project_zip,
@@ -22,6 +32,7 @@ from .export import (
     individual_wav_source,
     is_mp3_file,
     prepare_individual_mp3,
+    prepare_mixed_master_mp3,
 )
 from .human_recordings import (
     SUPPORTED_HUMAN_AUDIO_TYPES,
@@ -33,6 +44,8 @@ from .human_recordings import (
     set_utterance_audio_source,
 )
 from .models import (
+    MAX_AMBIENT_GAIN_DB,
+    MIN_AMBIENT_GAIN_DB,
     DialogueProject,
     SpeakerProfile,
     SpeakerTTSConfig,
@@ -252,6 +265,7 @@ def _apply_project_widget_reset() -> None:
         "new-speaker-",
         "pronunciation-project-",
         "utterance-pronunciation-",
+        "ambient-",
     )
     for key in list(st.session_state):
         if key.startswith(prefixes):
@@ -267,6 +281,9 @@ def _init_state() -> tuple[AppPaths, ProjectStore]:
         st.session_state.project_dir = None
         st.session_state.master_wav = None
         st.session_state.master_mp3 = None
+        st.session_state.master_mixed_wav = None
+        st.session_state.master_mixed_mp3 = None
+        st.session_state.ambient_preview = None
         st.session_state.project_zip = None
         st.session_state.preview_voice = None
         st.session_state.external_actions_enabled = None
@@ -293,6 +310,12 @@ def _init_state() -> tuple[AppPaths, ProjectStore]:
         st.session_state.qwen_session_confirmed = False
     if "qwen_cpu_emergency_confirmed" not in st.session_state:
         st.session_state.qwen_cpu_emergency_confirmed = False
+    if "master_mixed_wav" not in st.session_state:
+        st.session_state.master_mixed_wav = None
+    if "master_mixed_mp3" not in st.session_state:
+        st.session_state.master_mixed_mp3 = None
+    if "ambient_preview" not in st.session_state:
+        st.session_state.ambient_preview = None
     if "global_pronunciation_rules" not in st.session_state:
         loaded_dictionary = GlobalPronunciationStore(paths).load()
         st.session_state.global_pronunciation_rules = list(loaded_dictionary.rules)
@@ -311,6 +334,13 @@ def _init_state() -> tuple[AppPaths, ProjectStore]:
 def _reset_artifacts() -> None:
     st.session_state.master_wav = None
     st.session_state.master_mp3 = None
+    _reset_ambient_artifacts()
+
+
+def _reset_ambient_artifacts() -> None:
+    st.session_state.master_mixed_wav = None
+    st.session_state.master_mixed_mp3 = None
+    st.session_state.ambient_preview = None
     st.session_state.project_zip = None
 
 
@@ -930,7 +960,8 @@ def _render_recovery(
     directory = Path(current)
     report = inspect_interrupted_synthesis(project, directory)
     partials = human_recording_partials(directory)
-    if not report.items and not partials:
+    ambient_partials = ambient_track_partials(directory)
+    if not report.items and not partials and not ambient_partials:
         return
     if partials:
         st.warning(
@@ -944,6 +975,20 @@ def _render_recovery(
             removed = cleanup_human_recording_partials(directory)
             st.session_state.recovery_notice = (
                 f"Importaciones parciales eliminadas de forma segura: {removed}."
+            )
+            st.rerun()
+    if ambient_partials:
+        st.warning(
+            f"Se detectaron {len(ambient_partials)} archivos ambientales parciales. "
+            "No se usarán como pista activa."
+        )
+        if st.button(
+            "Limpiar importaciones ambientales parciales",
+            disabled=capabilities.has_active_synthesis,
+        ):
+            removed = cleanup_ambient_track_partials(directory)
+            st.session_state.recovery_notice = (
+                f"Importaciones ambientales parciales eliminadas de forma segura: {removed}."
             )
             st.rerun()
     if not report.items:
@@ -2379,6 +2424,331 @@ def _render_utterances(
         st.rerun()
 
 
+def _render_ambient_track(
+    project: DialogueProject,
+    store: ProjectStore,
+    paths: AppPaths,
+    diagnostics: dict[str, object],
+    capabilities: ProjectCapabilities,
+) -> None:
+    st.markdown("## Pista ambiental y efectos")
+    st.info("La voz siempre tendrá prioridad sobre el fondo.")
+    st.caption(
+        "Esta versión admite una pista ambiental continua por proyecto. "
+        "Los efectos puntuales quedan reservados para una fase posterior."
+    )
+    track = project.ambient_track
+    disabled = not capabilities.can_edit_project or capabilities.has_active_synthesis
+    uploaded = st.file_uploader(
+        "Subir pista" if track is None else "Reemplazar pista",
+        type=[suffix.lstrip(".") for suffix in SUPPORTED_AMBIENT_AUDIO_TYPES],
+        key=f"ambient-upload-{project.project_id}",
+        disabled=disabled,
+        help="Se conservará el archivo original y se creará un WAV mono a 48000 Hz.",
+    )
+    replacement_confirmed = track is None
+    if uploaded is not None and track is not None:
+        replacement_confirmed = st.checkbox(
+            "Confirmo que deseo reemplazar la pista ambiental activa",
+            key=f"ambient-replace-confirm-{project.project_id}",
+            disabled=disabled,
+        )
+    if uploaded is not None and st.button(
+        "Importar pista" if track is None else "Reemplazar pista",
+        key=f"ambient-import-{project.project_id}",
+        type="primary",
+        disabled=disabled or not replacement_confirmed,
+    ):
+        try:
+            directory = _ensure_saved(store)
+            with st.spinner("Validando y normalizando pista ambiental…"):
+                import_ambient_track_bytes(
+                    project,
+                    directory,
+                    uploaded.getvalue(),
+                    uploaded.name,
+                    paths.temporary,
+                )
+                store.save(project, directory)
+            _reset_ambient_artifacts()
+            _request_project_widget_reset()
+            st.toast("Pista ambiental lista")
+            st.rerun()
+        except (OSError, RuntimeError, ValueError, AmbientTrackError) as exc:
+            st.error(str(exc))
+
+    track = project.ambient_track
+    if track is None:
+        st.caption("Sube WAV, MP3, M4A, AAC, FLAC, OGG u Opus para preparar el fondo.")
+        return
+    project_dir = Path(st.session_state.project_dir) if st.session_state.project_dir else None
+    original = (
+        _safe_audio(project_dir, track.original_relative_path)
+        if project_dir is not None
+        else None
+    )
+    normalized = (
+        _safe_audio(project_dir, track.normalized_relative_path)
+        if project_dir is not None
+        else None
+    )
+    size_mib = track.original_size_bytes / (1024 * 1024)
+    st.caption(
+        f"{track.original_filename} · {track.duration_seconds:.2f} s · "
+        f"{track.original_codec} · {size_mib:.2f} MiB"
+    )
+    playback = st.columns(2)
+    if original is not None:
+        with playback[0]:
+            st.markdown("**Reproducir original**")
+            st.audio(str(original), format=track.media_type)
+            with original.open("rb") as handle:
+                st.download_button(
+                    "Pista ambiental original",
+                    data=handle,
+                    file_name=track.original_filename,
+                    mime=track.media_type,
+                    key=f"ambient-original-{project.project_id}",
+                    on_click="ignore",
+                    use_container_width=True,
+                )
+    else:
+        playback[0].error("Falta el archivo ambiental original.")
+    if normalized is not None:
+        with playback[1]:
+            st.markdown("**Reproducir normalizada**")
+            st.audio(str(normalized), format="audio/wav")
+            with normalized.open("rb") as handle:
+                st.download_button(
+                    "Pista ambiental normalizada",
+                    data=handle,
+                    file_name="pista-ambiental-normalizada.wav",
+                    mime="audio/wav",
+                    key=f"ambient-normalized-{project.project_id}",
+                    on_click="ignore",
+                    use_container_width=True,
+                )
+    else:
+        playback[1].error("Falta el WAV ambiental normalizado.")
+
+    modes = ("once", "loop", "trim")
+    mode_labels = {
+        "once": "Una vez",
+        "loop": "Repetir hasta terminar la voz",
+        "trim": "Recortar",
+    }
+    with st.form(f"ambient-settings-{project.project_id}"):
+        mode = st.selectbox(
+            "Modo",
+            modes,
+            index=modes.index(track.loop_mode),
+            format_func=lambda value: mode_labels[value],
+            key=f"ambient-mode-{project.project_id}",
+            disabled=disabled,
+        )
+        first_row = st.columns(2)
+        offset = first_row[0].number_input(
+            "Inicio en segundos",
+            min_value=0.0,
+            max_value=7200.0,
+            value=float(track.start_offset_seconds),
+            step=0.1,
+            key=f"ambient-offset-{project.project_id}",
+            disabled=disabled,
+        )
+        gain = first_row[1].slider(
+            "Volumen del fondo (dB)",
+            min_value=float(MIN_AMBIENT_GAIN_DB),
+            max_value=float(MAX_AMBIENT_GAIN_DB),
+            value=float(track.gain_db),
+            step=1.0,
+            key=f"ambient-gain-{project.project_id}",
+            disabled=disabled,
+        )
+        ducking = st.checkbox(
+            "Ducking de voz",
+            value=track.ducking_enabled,
+            key=f"ambient-ducking-{project.project_id}",
+            disabled=disabled,
+        )
+        duck_row = st.columns(3)
+        reduction = duck_row[0].number_input(
+            "Reducción durante voz (dB)",
+            min_value=0.0,
+            max_value=36.0,
+            value=float(track.ducking_reduction_db),
+            step=1.0,
+            key=f"ambient-reduction-{project.project_id}",
+            disabled=disabled or not ducking,
+        )
+        attack = duck_row[1].number_input(
+            "Attack (ms)",
+            min_value=0.01,
+            max_value=2000.0,
+            value=float(track.attack_ms),
+            step=5.0,
+            key=f"ambient-attack-{project.project_id}",
+            disabled=disabled or not ducking,
+        )
+        release = duck_row[2].number_input(
+            "Release (ms)",
+            min_value=0.01,
+            max_value=9000.0,
+            value=float(track.release_ms),
+            step=50.0,
+            key=f"ambient-release-{project.project_id}",
+            disabled=disabled or not ducking,
+        )
+        fade_row = st.columns(3)
+        fade_in = fade_row[0].number_input(
+            "Fade in (s)",
+            min_value=0.0,
+            max_value=30.0,
+            value=float(track.fade_in_seconds),
+            step=0.1,
+            key=f"ambient-fade-in-{project.project_id}",
+            disabled=disabled,
+        )
+        fade_out = fade_row[1].number_input(
+            "Fade out (s)",
+            min_value=0.0,
+            max_value=30.0,
+            value=float(track.fade_out_seconds),
+            step=0.1,
+            key=f"ambient-fade-out-{project.project_id}",
+            disabled=disabled,
+        )
+        crossfade = fade_row[2].number_input(
+            "Crossfade de loop (s)",
+            min_value=0.0,
+            max_value=10.0,
+            value=float(track.crossfade_seconds),
+            step=0.05,
+            key=f"ambient-crossfade-{project.project_id}",
+            disabled=disabled or mode != "loop",
+        )
+        limiter = st.checkbox(
+            "Limiter final",
+            value=track.limiter_enabled,
+            key=f"ambient-limiter-{project.project_id}",
+            disabled=disabled,
+        )
+        settings_saved = st.form_submit_button(
+            "Guardar ajustes ambientales",
+            disabled=disabled,
+            use_container_width=True,
+        )
+    if settings_saved:
+        try:
+            update_ambient_track(
+                project,
+                loop_mode=mode,
+                start_offset_seconds=float(offset),
+                gain_db=float(gain),
+                ducking_enabled=bool(ducking),
+                ducking_reduction_db=float(reduction),
+                attack_ms=float(attack),
+                release_ms=float(release),
+                fade_in_seconds=float(fade_in),
+                fade_out_seconds=float(fade_out),
+                limiter_enabled=bool(limiter),
+                crossfade_seconds=float(crossfade),
+            )
+            directory = _ensure_saved(store)
+            store.save(project, directory)
+            _reset_ambient_artifacts()
+            st.toast("Ajustes ambientales guardados")
+            st.rerun()
+        except (OSError, RuntimeError, ValueError, AmbientTrackError) as exc:
+            st.error(str(exc))
+
+    voice_master = Path(st.session_state.master_wav) if st.session_state.master_wav else None
+    voice_exists = bool(voice_master and voice_master.is_file())
+    mix_disabled = (
+        disabled
+        or not voice_exists
+        or normalized is None
+        or not bool(diagnostics["ffmpeg"])
+    )
+    actions = st.columns(2)
+    if actions[0].button(
+        "Generar vista previa (20 s)",
+        key=f"ambient-preview-button-{project.project_id}",
+        disabled=mix_disabled,
+        use_container_width=True,
+    ):
+        try:
+            assert voice_master is not None and project_dir is not None
+            preview = paths.temporary / "ambient-previews" / f"{project.project_id}.wav"
+            with st.spinner("Mezclando vista previa con FFmpeg…"):
+                mix_ambient_with_voice(
+                    voice_master,
+                    project_dir,
+                    project.ambient_track,
+                    preview,
+                    preview_seconds=20,
+                )
+            st.session_state.ambient_preview = str(preview)
+            st.toast("Vista previa ambiental lista")
+            st.rerun()
+        except (OSError, RuntimeError, ValueError, AmbientTrackError) as exc:
+            st.error(str(exc))
+    if actions[1].button(
+        "Generar master mezclado",
+        key=f"ambient-mix-button-{project.project_id}",
+        disabled=mix_disabled,
+        use_container_width=True,
+    ):
+        try:
+            assert voice_master is not None and project_dir is not None
+            destination = project_dir / "exports" / "master-mixed.wav"
+            with st.spinner("Mezclando master completo con FFmpeg…"):
+                mix_ambient_with_voice(
+                    voice_master,
+                    project_dir,
+                    project.ambient_track,
+                    destination,
+                )
+            st.session_state.master_mixed_wav = str(destination)
+            st.session_state.master_mixed_mp3 = None
+            st.session_state.project_zip = None
+            st.toast("Master mezclado listo")
+            st.rerun()
+        except (OSError, RuntimeError, ValueError, AmbientTrackError) as exc:
+            st.error(str(exc))
+    if not voice_exists:
+        st.caption("Construye primero el master de voz para habilitar vista previa y mezcla.")
+    preview_path = (
+        Path(st.session_state.ambient_preview)
+        if st.session_state.ambient_preview
+        else None
+    )
+    if preview_path is not None and preview_path.is_file():
+        st.markdown("### Vista previa mezclada")
+        st.audio(str(preview_path), format="audio/wav")
+
+    confirm_delete = st.checkbox(
+        "Confirmo que deseo eliminar los archivos administrados de esta pista",
+        key=f"ambient-delete-confirm-{project.project_id}",
+        disabled=disabled,
+    )
+    if st.button(
+        "Eliminar pista",
+        key=f"ambient-delete-{project.project_id}",
+        disabled=disabled or not confirm_delete,
+    ):
+        try:
+            assert project_dir is not None
+            delete_ambient_track(project, project_dir)
+            store.save(project, project_dir)
+            _reset_ambient_artifacts()
+            _request_project_widget_reset()
+            st.toast("Pista ambiental eliminada")
+            st.rerun()
+        except (OSError, RuntimeError, ValueError, AmbientTrackError) as exc:
+            st.error(str(exc))
+
+
 def _render_global_actions(
     project: DialogueProject,
     store: ProjectStore,
@@ -2457,7 +2827,7 @@ def _render_global_actions(
             destination, _ = build_master(project, directory)
             st.session_state.master_wav = str(destination)
             st.session_state.master_mp3 = None
-            st.session_state.project_zip = None
+            _reset_ambient_artifacts()
             st.toast("WAV maestro listo")
         except (OSError, RuntimeError, ValueError) as exc:
             st.error(str(exc))
@@ -2488,13 +2858,13 @@ def _render_global_actions(
     master = Path(st.session_state.master_wav) if st.session_state.master_wav else None
     mp3 = Path(st.session_state.master_mp3) if st.session_state.master_mp3 else None
     if master and master.is_file():
-        st.markdown("### Diálogo maestro")
-        with st.expander("Escuchar diálogo", expanded=True):
+        st.markdown("### Voz sin fondo")
+        with st.expander("Escuchar voz sin fondo", expanded=True):
             st.audio(str(master), format="audio/wav")
         downloads = st.columns(2)
         with master.open("rb") as handle:
             downloads[0].download_button(
-                "Exportar WAV",
+                "Descargar voz sin fondo (WAV)",
                 data=handle,
                 file_name=f"{project.title}.wav",
                 mime="audio/wav",
@@ -2503,12 +2873,64 @@ def _render_global_actions(
         if mp3 and mp3.is_file():
             with mp3.open("rb") as handle:
                 downloads[1].download_button(
-                    "Exportar MP3",
+                    "Descargar voz sin fondo (MP3)",
                     data=handle,
                     file_name=f"{project.title}.mp3",
                     mime="audio/mpeg",
                     use_container_width=True,
                 )
+    mixed = (
+        Path(st.session_state.master_mixed_wav)
+        if st.session_state.master_mixed_wav
+        else None
+    )
+    mixed_mp3 = (
+        Path(st.session_state.master_mixed_mp3)
+        if st.session_state.master_mixed_mp3
+        else None
+    )
+    if mixed is not None and mixed.is_file():
+        st.markdown("### Versión mezclada")
+        st.audio(str(mixed), format="audio/wav")
+        mixed_downloads = st.columns(2)
+        with mixed.open("rb") as handle:
+            mixed_downloads[0].download_button(
+                "Descargar versión mezclada (WAV)",
+                data=handle,
+                file_name=f"{project.title}-mezclado.wav",
+                mime="audio/wav",
+                use_container_width=True,
+            )
+        if mixed_mp3 is not None and mixed_mp3.is_file():
+            with mixed_mp3.open("rb") as handle:
+                mixed_downloads[1].download_button(
+                    "Descargar versión mezclada (MP3)",
+                    data=handle,
+                    file_name=f"{project.title}-mezclado.mp3",
+                    mime="audio/mpeg",
+                    use_container_width=True,
+                )
+        elif mixed_downloads[1].button(
+            "Crear MP3 mezclado",
+            disabled=(
+                not bool(diagnostics["ffmpeg"])
+                or capabilities.has_active_synthesis
+                or project_dir is None
+            ),
+            use_container_width=True,
+        ):
+            try:
+                assert project_dir is not None
+                prepared, reused = prepare_mixed_master_mp3(
+                    mixed,
+                    project_dir / "exports",
+                )
+                st.session_state.master_mixed_mp3 = str(prepared)
+                st.session_state.project_zip = None
+                st.toast("MP3 mezclado reutilizado" if reused else "MP3 mezclado listo")
+                st.rerun()
+            except (OSError, RuntimeError, ValueError) as exc:
+                st.error(str(exc))
     if st.button(
         "Exportar proyecto ZIP",
         disabled=not capabilities.can_export_project,
@@ -2523,6 +2945,10 @@ def _render_global_actions(
                 destination,
                 master_wav=master if master and master.is_file() else None,
                 master_mp3=mp3 if mp3 and mp3.is_file() else None,
+                mixed_wav=mixed if mixed and mixed.is_file() else None,
+                mixed_mp3=(
+                    mixed_mp3 if mixed_mp3 and mixed_mp3.is_file() else None
+                ),
             )
             st.session_state.project_zip = str(destination)
             st.toast("Proyecto portable listo")
@@ -2579,5 +3005,7 @@ def main() -> None:
     _render_qwen_gallery(project, paths, diagnostics, capabilities)
     st.divider()
     _render_utterances(project, store, paths, diagnostics, capabilities)
+    st.divider()
+    _render_ambient_track(project, store, paths, diagnostics, capabilities)
     st.divider()
     _render_global_actions(project, store, paths, diagnostics)
