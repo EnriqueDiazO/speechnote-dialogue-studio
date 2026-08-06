@@ -1,9 +1,10 @@
 # SpeechNote Dialogue Studio
 
 Estudio local en Streamlit para escribir diálogos con varios hablantes, elegir Speech Note o
-Qwen3-TTS por personaje o intervención, sintetizar y ensamblar un WAV maestro. El texto y el
-audio permanecen en el equipo. Speech Note se controla por la CLI de su Flatpak y Qwen se ejecuta
-en un servicio local aislado que sólo escucha en `127.0.0.1`.
+Qwen3-TTS por personaje o intervención, importar grabaciones humanas hechas fuera de la
+aplicación y ensamblar un WAV maestro. El texto y el audio permanecen en el equipo. Speech Note se
+controla por la CLI de su Flatpak y Qwen se ejecuta en un servicio local aislado que sólo escucha
+en `127.0.0.1`.
 
 ## Requisitos
 
@@ -62,12 +63,14 @@ modelo al validar el runtime.
 
 ## Flujo de trabajo
 
-1. Abre Speech Note y habilita la invocación externa, o inicia el backend Qwen desde la UI.
+1. Abre Speech Note y habilita la invocación externa, inicia Qwen desde la UI o prepara una
+   grabación humana existente para importarla.
 2. Carga el proyecto de ejemplo o crea un proyecto nuevo.
 3. Usa **Pronunciación** para previsualizar ecuaciones, crear reglas globales o del proyecto y
    confirmar términos técnicos. El texto escrito nunca se reemplaza por la lectura derivada.
-4. Elige proveedor, voz e idioma por personaje. Una intervención puede tener overrides de voz y
-   de pronunciación propios.
+4. Elige el origen del audio por intervención: Speech Note, Qwen o **Grabación humana**. Las
+   fuentes TTS admiten overrides de voz y pronunciación; la grabación conserva el texto sólo como
+   guion o transcripción de referencia.
 5. Pulsa **Generar** en una tarjeta o **Generar pendientes**. Speech Note y Qwen reciben el mismo
    texto hablado efectivo. Editar el texto, el perfil, una regla aplicable, el hablante o su
    voz marca el audio como desactualizado, pero conserva la toma anterior.
@@ -80,6 +83,10 @@ modelo al validar el runtime.
 
 No cierres Speech Note mientras una voz Piper está trabajando. Las síntesis se ejecutan de forma
 secuencial; nunca se lanzan dos a la vez, incluso al comparar varias voces Qwen.
+
+La importación humana admite WAV, MP3, M4A, AAC, FLAC, OGG y Opus cuando FFmpeg puede
+decodificarlos. Conserva el archivo original y crea un WAV PCM mono a 48 kHz para reproducción y
+mezcla. Esta fase no graba desde el micrófono. Consulta [docs/HUMAN_RECORDINGS.md](docs/HUMAN_RECORDINGS.md).
 
 El modelo Qwen instalado es `Qwen3-TTS-12Hz-0.6B-CustomVoice`. Permite nueve voces, once idiomas
 y controles de sampling. Aunque la API pública acepta `instruct`, la implementación 0.1.1 fuerza
@@ -97,8 +104,10 @@ La raíz se descubre con `xdg-user-dir MUSIC`, no se asume `~/Music`:
 ├── projects/<slug>-<id-corto>/
 │   ├── project.json
 │   ├── manifest.json
-│   ├── audio/raw/
-│   ├── audio/normalized/
+│   ├── audio/raw/                    # salidas TTS originales
+│   ├── audio/normalized/             # segmentos TTS normalizados
+│   ├── audio/human/original/         # archivos humanos preservados
+│   ├── audio/human/normalized/       # WAV humanos para mezcla
 │   └── exports/
 ├── config/
 │   ├── pronunciation-dictionary.json
