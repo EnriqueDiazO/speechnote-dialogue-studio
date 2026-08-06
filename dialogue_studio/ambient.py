@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import subprocess
@@ -11,7 +12,15 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
-from .audio import AudioInfo, normalize_audio, probe_wave, sha256_file
+from .audio import (
+    MASTER_CHANNELS,
+    MASTER_CODEC,
+    MASTER_SAMPLE_RATE,
+    AudioInfo,
+    normalize_audio,
+    probe_wave,
+    sha256_file,
+)
 from .human_recordings import (
     SUPPORTED_HUMAN_AUDIO_TYPES,
     HumanRecordingError,
@@ -56,6 +65,7 @@ class AmbientTrackLimits:
 
 
 DEFAULT_AMBIENT_TRACK_LIMITS = AmbientTrackLimits()
+MAX_LOOP_SEGMENTS = 512
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 Normalizer = Callable[..., AudioInfo]
 
@@ -275,3 +285,238 @@ def cleanup_ambient_track_partials(project_dir: Path) -> int:
     for candidate in partials:
         candidate.unlink(missing_ok=True)
     return len(partials)
+
+
+def _loop_filter(
+    ambient_frames: int,
+    required_frames: int,
+    crossfade_frames: int,
+) -> tuple[list[str], str]:
+    """Build a finite sequence so FFmpeg never depends on an unbounded input."""
+
+    effective_crossfade = min(crossfade_frames, max(0, ambient_frames // 4))
+    step_frames = ambient_frames - effective_crossfade
+    repeat_count = max(1, math.ceil((required_frames - effective_crossfade) / step_frames))
+    if repeat_count > MAX_LOOP_SEGMENTS:
+        raise AmbientTrackError(
+            "La pista es demasiado corta para repetirla de forma segura. "
+            "Usa un ambiente continuo más largo (se recomiendan 20–60 segundos)."
+        )
+    if repeat_count == 1:
+        return (
+            [
+                "[1:a]aresample=48000,"
+                "aformat=sample_fmts=fltp:channel_layouts=mono,"
+                f"atrim=end_sample={ambient_frames},asetpts=PTS-STARTPTS[ambient-sequence]"
+            ],
+            "ambient-sequence",
+        )
+
+    split_labels = "".join(f"[ambient-{index}]" for index in range(repeat_count))
+    filters = [
+        "[1:a]aresample=48000,"
+        "aformat=sample_fmts=fltp:channel_layouts=mono,"
+        f"atrim=end_sample={ambient_frames},asetpts=PTS-STARTPTS,"
+        f"asplit={repeat_count}{split_labels}"
+    ]
+    previous = "ambient-0"
+    for index in range(1, repeat_count):
+        output = "ambient-sequence" if index == repeat_count - 1 else f"ambient-loop-{index}"
+        filters.append(
+            f"[{previous}][ambient-{index}]acrossfade="
+            f"ns={effective_crossfade}:overlap=1:c1=tri:c2=tri[{output}]"
+        )
+        previous = output
+    return filters, previous
+
+
+def _single_pass_filter(ambient_frames: int) -> tuple[list[str], str]:
+    return (
+        [
+            "[1:a]aresample=48000,"
+            "aformat=sample_fmts=fltp:channel_layouts=mono,"
+            f"atrim=end_sample={ambient_frames},asetpts=PTS-STARTPTS[ambient-sequence]"
+        ],
+        "ambient-sequence",
+    )
+
+
+def _clean_ffmpeg_error(stderr: str, limit: int = 1200) -> str:
+    return " ".join(stderr.strip().split())[-limit:]
+
+
+def mix_ambient_with_voice(
+    voice_master: Path,
+    project_dir: Path,
+    track: AmbientTrack,
+    destination: Path,
+    *,
+    preview_seconds: float | None = None,
+    runner: Runner = subprocess.run,
+    timeout: float = 300,
+) -> AudioInfo:
+    """Create an exact-length derived mix without modifying either source."""
+
+    track.validate()
+    if not track.enabled:
+        raise AmbientTrackError("La pista ambiental está desactivada")
+    if timeout <= 0:
+        raise ValueError("timeout debe ser positivo")
+    voice_info = probe_wave(voice_master)
+    if not voice_info.is_master_format:
+        raise AmbientTrackError("El master de voz debe ser WAV PCM mono a 48000 Hz")
+    if preview_seconds is not None and preview_seconds <= 0:
+        raise ValueError("preview_seconds debe ser positivo")
+
+    target_seconds = min(voice_info.duration_seconds, preview_seconds or math.inf)
+    target_frames = round(target_seconds * MASTER_SAMPLE_RATE)
+    if target_frames <= 0:
+        raise AmbientTrackError("El master de voz está vacío")
+    ambient_source = safe_write_path(project_dir, track.normalized_relative_path)
+    if not ambient_source.is_file() or ambient_source.is_symlink():
+        raise AmbientTrackError("No se encontró la pista ambiental normalizada")
+    if sha256_file(ambient_source) != track.normalized_sha256:
+        raise AmbientTrackError("La pista ambiental normalizada no coincide con el proyecto")
+    ambient_info = probe_wave(ambient_source)
+    if not ambient_info.is_master_format:
+        raise AmbientTrackError("La pista ambiental normalizada tiene un formato inesperado")
+    ambient_frames = round(ambient_info.duration_seconds * MASTER_SAMPLE_RATE)
+    if ambient_frames <= 0:
+        raise AmbientTrackError("La pista ambiental normalizada está vacía")
+
+    voice_digest = sha256_file(voice_master)
+    offset_frames = round(track.start_offset_seconds * MASTER_SAMPLE_RATE)
+    required_frames = max(0, target_frames - offset_frames)
+    audible_frames = (
+        required_frames
+        if track.loop_mode == "loop"
+        else min(required_frames, ambient_frames)
+    )
+
+    ducking_active = track.ducking_enabled and track.ducking_reduction_db > 0
+    voice_filter = (
+        "[0:a]aresample=48000,"
+        "aformat=sample_fmts=fltp:channel_layouts=mono,"
+        f"atrim=end_sample={target_frames},asetpts=PTS-STARTPTS"
+    )
+    if ducking_active:
+        voice_filter += ",asplit=2[voice][sidechain]"
+    else:
+        voice_filter += "[voice]"
+    filters = [voice_filter]
+    if audible_frames:
+        if track.loop_mode == "loop":
+            sequence_filters, sequence_label = _loop_filter(
+                ambient_frames,
+                required_frames,
+                round(track.crossfade_seconds * MASTER_SAMPLE_RATE),
+            )
+        else:
+            sequence_filters, sequence_label = _single_pass_filter(ambient_frames)
+        filters.extend(sequence_filters)
+        processing = (
+            f"[{sequence_label}]atrim=end_sample={audible_frames},"
+            f"volume={track.gain_db:g}dB"
+        )
+        fade_in_frames = min(
+            round(track.fade_in_seconds * MASTER_SAMPLE_RATE), audible_frames
+        )
+        fade_out_frames = min(
+            round(track.fade_out_seconds * MASTER_SAMPLE_RATE), audible_frames
+        )
+        if fade_in_frames:
+            processing += f",afade=t=in:ss=0:ns={fade_in_frames}"
+        if fade_out_frames:
+            processing += (
+                f",afade=t=out:ss={audible_frames - fade_out_frames}:"
+                f"ns={fade_out_frames}"
+            )
+        processing += (
+            f",adelay={offset_frames}S:all=1,apad=whole_len={target_frames},"
+            f"atrim=end_sample={target_frames}[background]"
+        )
+        filters.append(processing)
+    else:
+        filters.append(
+            "[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=mono,"
+            f"atrim=end_sample={target_frames},volume=0,"
+            f"apad=whole_len={target_frames},atrim=end_sample={target_frames}[background]"
+        )
+
+    if ducking_active:
+        ratio = min(20.0, 1.0 + track.ducking_reduction_db * 7.0 / 12.0)
+        filters.append(
+            "[background][sidechain]sidechaincompress="
+            f"threshold=0.02:ratio={ratio:g}:attack={track.attack_ms:g}:"
+            f"release={track.release_ms:g}:detection=rms[ducked]"
+        )
+    else:
+        filters.append("[background]anull[ducked]")
+    final_filter = (
+        "[voice][ducked]amix=inputs=2:duration=first:"
+        "dropout_transition=0:normalize=0"
+    )
+    if track.limiter_enabled:
+        final_filter += ",alimiter=limit=0.95:level=disabled"
+    final_filter += f",atrim=end_sample={target_frames}[out]"
+    filters.append(final_filter)
+
+    if destination.is_symlink():
+        raise AmbientTrackError("No se sobrescriben enlaces simbólicos")
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    partial = destination.with_name(f"{destination.name}.partial")
+    if partial.exists() or partial.is_symlink():
+        raise AmbientTrackError("Existe una mezcla .partial pendiente de recuperación")
+    try:
+        try:
+            result = runner(
+                [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-hide_banner",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(voice_master),
+                    "-i",
+                    str(ambient_source),
+                    "-filter_complex",
+                    ";".join(filters),
+                    "-map",
+                    "[out]",
+                    "-ar",
+                    str(MASTER_SAMPLE_RATE),
+                    "-ac",
+                    str(MASTER_CHANNELS),
+                    "-c:a",
+                    MASTER_CODEC,
+                    "-f",
+                    "wav",
+                    str(partial),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise AmbientTrackError("FFmpeg no está disponible") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise AmbientTrackError("FFmpeg excedió el tiempo límite al mezclar") from exc
+        if result.returncode != 0:
+            raise AmbientTrackError(
+                "FFmpeg no pudo mezclar la pista ambiental: "
+                f"{_clean_ffmpeg_error(result.stderr)}"
+            )
+        mixed_info = probe_wave(partial)
+        if not mixed_info.is_master_format:
+            raise AmbientTrackError("FFmpeg no produjo un master mezclado válido")
+        mixed_frames = round(mixed_info.duration_seconds * MASTER_SAMPLE_RATE)
+        if mixed_frames != target_frames:
+            raise AmbientTrackError("La mezcla no terminó exactamente con la voz")
+        if sha256_file(voice_master) != voice_digest:
+            raise AmbientTrackError("El master de voz cambió durante la mezcla")
+        os.replace(partial, destination)
+        return mixed_info
+    finally:
+        partial.unlink(missing_ok=True)
