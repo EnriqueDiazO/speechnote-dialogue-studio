@@ -17,27 +17,31 @@ GPU_QUERY = (
     "name,driver_version,temperature.gpu,utilization.gpu,"
     "memory.total,memory.used,memory.free"
 )
-KERNEL_TERMS = (
-    "nvrm",
-    "xid",
-    "nvidia-modeset",
-    "fallen off",
-    "mmu fault",
-    "gpu has fallen",
-    "failed to idle",
-    "display engine",
-    "hang",
-    "timeout",
+KERNEL_EVENT_PATTERNS = (
+    re.compile(r"\bnvrm\b", re.IGNORECASE),
+    re.compile(r"\bxid\b", re.IGNORECASE),
+    re.compile(r"\bnvidia-modeset\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:fallen off|mmu fault|gpu has fallen|failed to idle|display engine)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:\b(?:nvrm|nvidia-modeset|gpu)\b.*\b(?:hang|hung|timeout|timed out)\b"
+        r"|\b(?:hang|hung|timeout|timed out)\b.*\b(?:nvrm|nvidia-modeset|gpu)\b)",
+        re.IGNORECASE,
+    ),
 )
-DISPLAY_RISK_TERMS = (
-    "display engine",
-    "failed to idle",
-    "nvidia-modeset",
-    "fallen off",
-    "gpu has fallen",
-    "mmu fault",
-    "hang",
-    "timeout",
+DISPLAY_RISK_PATTERNS = (
+    re.compile(
+        r"\b(?:display engine|failed to idle|fallen off|gpu has fallen|mmu fault)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:\bnvidia-modeset\b.*\b(?:error|warning|warn|failed|failure|hang|hung|"
+        r"timeout|timed out|fault)\b|\b(?:error|warning|warn|failed|failure|hang|hung|"
+        r"timeout|timed out|fault)\b.*\bnvidia-modeset\b)",
+        re.IGNORECASE,
+    ),
 )
 GRAPHICAL_APP_TERMS = ("code", "electron", "firefox", "speech note", "speech-note")
 
@@ -125,8 +129,7 @@ def _filtered_kernel_events(output: str) -> list[str]:
     events: list[str] = []
     for raw in output.splitlines():
         line = raw.strip()
-        lowered = line.lower()
-        if line and any(term in lowered for term in KERNEL_TERMS):
+        if line and any(pattern.search(line) for pattern in KERNEL_EVENT_PATTERNS):
             events.append(line[:1000])
     return events[-100:]
 
@@ -317,7 +320,9 @@ def run_gpu_preflight(
     other_workers = [pid for pid in worker_pids if pid != recognized_worker_pid]
     recent_xid = [line for line in kernel_events if "xid" in line.lower()]
     display_events = [
-        line for line in kernel_events if any(term in line.lower() for term in DISPLAY_RISK_TERMS)
+        line
+        for line in kernel_events
+        if any(pattern.search(line) for pattern in DISPLAY_RISK_PATTERNS)
     ]
 
     essential_sources = ["nvidia_smi_gpu", "nvidia_smi_compute", "qwen_runtime"]

@@ -113,6 +113,26 @@ def test_safe_preflight_allows_with_expected_x11_warning(tmp_path) -> None:
     )
 
 
+def test_normal_boot_messages_do_not_look_like_display_engine_warnings(tmp_path) -> None:
+    journal = """\
+kernel: zhaoxin Shanghai
+kernel: nvme nvme0: Shutdown timeout set to 10 seconds
+kernel: loop0: detected capacity change from 0 to 8
+kernel: nvidia 0000:01:00.0: vgaarb: VGA decodes changed
+kernel: NVRM: loading NVIDIA UNIX x86_64 Kernel Module 535.309.01
+kernel: nvidia-modeset: Loading NVIDIA Kernel Mode Setting Driver
+"""
+
+    result = preflight(FakeRunner(journal=journal), tmp_path)
+
+    assert result.allowed is True
+    assert not any("motor gráfico" in blocker for blocker in result.blockers)
+    assert result.recent_kernel_events == (
+        "kernel: NVRM: loading NVIDIA UNIX x86_64 Kernel Module 535.309.01",
+        "kernel: nvidia-modeset: Loading NVIDIA Kernel Mode Setting Driver",
+    )
+
+
 @pytest.mark.parametrize(
     ("runner", "message"),
     (
@@ -124,6 +144,12 @@ def test_safe_preflight_allows_with_expected_x11_warning(tmp_path) -> None:
         ),
         (FakeRunner(gpu="Fake RTX, 535.1, 80, 10, 8192, 1024, 7168"), "Temperatura"),
         (FakeRunner(journal="kernel: NVRM: Xid 31, pid=9\n"), "eventos Xid"),
+        (
+            FakeRunner(
+                journal="kernel: nvidia-modeset: ERROR: GPU:0: Failed to idle display engine\n"
+            ),
+            "motor gráfico",
+        ),
     ),
 )
 def test_preflight_blocks_known_gpu_risks(runner, message, tmp_path) -> None:

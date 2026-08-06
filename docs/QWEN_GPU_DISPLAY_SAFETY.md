@@ -38,7 +38,7 @@ El controller consulta sin privilegios:
 - CUDA y BF16 mediante un proceso corto del runtime Qwen externo;
 - tipo de sesión y `DISPLAY`;
 - eventos recientes filtrados de `journalctl -k`, incluidos NVRM, Xid, MMU, modeset, motor de
-  pantalla, hang y timeout;
+  pantalla y los hang/timeout asociados explícitamente con NVIDIA o la GPU;
 - workers Qwen no reconocidos y síntesis en curso.
 
 La política predeterminada es fail-closed. Falta de datos esenciales, CUDA/BF16 ausentes, Xid
