@@ -8,8 +8,12 @@ build/
 *.egg-info/
 *.wav
 *.mp3
+*.m4a
+*.aac
+*.flac
+*.ogg
+*.opus
 *.zip
 workspace/
 projects/
 exports/
-
