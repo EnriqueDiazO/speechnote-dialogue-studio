@@ -319,6 +319,11 @@ def _loop_filter(
         f"atrim=end_sample={ambient_frames},asetpts=PTS-STARTPTS,"
         f"asplit={repeat_count}{split_labels}"
     ]
+    if effective_crossfade == 0:
+        filters.append(
+            f"{split_labels}concat=n={repeat_count}:v=0:a=1[ambient-sequence]"
+        )
+        return filters, "ambient-sequence"
     previous = "ambient-0"
     for index in range(1, repeat_count):
         output = "ambient-sequence" if index == repeat_count - 1 else f"ambient-loop-{index}"
