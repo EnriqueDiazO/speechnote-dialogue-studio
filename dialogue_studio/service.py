@@ -12,6 +12,7 @@ from typing import Any
 from uuid import uuid4
 
 from .audio import AudioInfo, concatenate_waves, normalize_audio, probe_audio, sha256_file
+from .human_recordings import delete_human_recording
 from .models import (
     RECOVERABLE_SYNTHESIS_MESSAGE,
     DialogueProject,
@@ -88,6 +89,8 @@ def update_speaker_voice(
     for utterance in project.utterances:
         if utterance.speaker_id == speaker_id:
             utterance.mark_stale()
+            if utterance.audio_source_kind != "human_recording":
+                utterance.audio_source_kind = effective_tts_config(project, utterance).provider
     project.touch()
 
 
@@ -107,6 +110,8 @@ def update_speaker_tts(
     for utterance in project.utterances:
         if utterance.speaker_id == speaker_id:
             utterance.mark_stale()
+            if utterance.audio_source_kind != "human_recording":
+                utterance.audio_source_kind = effective_tts_config(project, utterance).provider
     project.touch()
 
 
@@ -138,6 +143,8 @@ def update_utterance_tts_override(
         return
     utterance.tts_override = deepcopy(override)
     utterance.mark_stale()
+    if utterance.audio_source_kind != "human_recording":
+        utterance.audio_source_kind = effective_tts_config(project, utterance).provider
     project.touch()
 
 
@@ -287,6 +294,10 @@ def audio_input_fingerprint(
     pronunciation_engine: PronunciationEngine | None = None,
     pronunciation_result: PronunciationResult | None = None,
 ) -> str:
+    if utterance.audio_source_kind == "human_recording":
+        if utterance.human_recording is None:
+            raise ValueError("La intervención humana todavía no tiene una grabación")
+        return utterance.human_recording.normalized_sha256
     speaker = project.speaker(utterance.speaker_id)
     config = effective_tts_config(project, utterance)
     provider_model = (
@@ -357,6 +368,7 @@ def add_utterance(
     selected = speaker_id or project.speakers[0].speaker_id
     project.speaker(selected)
     utterance = Utterance.create(len(project.utterances) + 1, selected, text)
+    utterance.audio_source_kind = project.speaker(selected).tts_config.provider
     project.utterances.append(utterance)
     project.touch()
     return utterance
@@ -387,6 +399,8 @@ def duplicate_utterance(project: DialogueProject, utterance_id: str) -> Utteranc
     duplicate.duration_seconds = None
     duplicate.sha256 = None
     duplicate.audio_fingerprint = None
+    duplicate.human_recording = None
+    duplicate.audio_source_kind = effective_tts_config(project, source).provider
     duplicate.spoken_text = None
     duplicate.written_text_hash = None
     duplicate.spoken_text_hash = None
@@ -403,7 +417,20 @@ def duplicate_utterance(project: DialogueProject, utterance_id: str) -> Utteranc
     return duplicate
 
 
-def delete_utterance(project: DialogueProject, utterance_id: str) -> None:
+def delete_utterance(
+    project: DialogueProject,
+    utterance_id: str,
+    *,
+    project_dir: Path | None = None,
+) -> None:
+    utterance = next(
+        (item for item in project.utterances if item.utterance_id == utterance_id),
+        None,
+    )
+    if utterance is not None and utterance.human_recording is not None:
+        if project_dir is None:
+            raise ValueError("Se necesita la carpeta del proyecto para eliminar la grabación")
+        delete_human_recording(project, project_dir, utterance_id)
     project.utterances = [item for item in project.utterances if item.utterance_id != utterance_id]
     project.normalize_order()
 
@@ -425,6 +452,10 @@ def generate_utterance(
     confirm_cpu_fallback: bool = False,
 ) -> Utterance:
     utterance = next(item for item in project.utterances if item.utterance_id == utterance_id)
+    if utterance.audio_source_kind == "human_recording":
+        raise ValueError(
+            "Esta intervención utiliza una grabación humana y no puede sintetizarse con TTS"
+        )
     speaker = project.speaker(utterance.speaker_id)
     tts = effective_tts_config(project, utterance)
     if not utterance.text.strip():

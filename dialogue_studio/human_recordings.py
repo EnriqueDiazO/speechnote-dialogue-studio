@@ -537,3 +537,11 @@ def delete_human_recording(
         utterance.error_message = None
     utterance.updated_at = utc_now()
     project.touch()
+
+
+def human_recording_text_changed(utterance: Utterance) -> bool:
+    recording = utterance.human_recording
+    if recording is None:
+        return False
+    current = hashlib.sha256(utterance.text.encode("utf-8")).hexdigest()
+    return current != recording.written_text_sha256

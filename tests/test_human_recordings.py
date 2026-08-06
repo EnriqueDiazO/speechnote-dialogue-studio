@@ -10,11 +10,20 @@ from dialogue_studio.human_recordings import (
     HumanRecordingError,
     HumanRecordingLimits,
     delete_human_recording,
+    human_recording_text_changed,
     import_human_recording,
     set_utterance_audio_source,
     validate_human_recording_source,
 )
-from dialogue_studio.models import DialogueProject
+from dialogue_studio.models import DialogueProject, SpeakerTTSConfig, UtteranceTTSOverride
+from dialogue_studio.pronunciation import PronunciationProfile
+from dialogue_studio.service import (
+    generate_utterance,
+    update_pronunciation_profile,
+    update_speaker_tts,
+    update_utterance,
+    update_utterance_tts_override,
+)
 
 pytestmark = pytest.mark.skipif(not has_ffmpeg(), reason="FFmpeg no disponible")
 
@@ -278,3 +287,97 @@ def test_switch_preserves_recording_and_delete_removes_only_managed_audio(
     assert utterance.status == "draft"
     assert not (project_dir / recording.original_relative_path).exists()
     assert not (project_dir / recording.normalized_relative_path).exists()
+
+
+def test_human_recording_cannot_be_overwritten_by_tts(make_wav, tmp_path: Path) -> None:
+    project = DialogueProject.new()
+    utterance = project.utterances[0]
+    utterance.text = "Texto"
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    source = make_wav(tmp_path / "source.wav")
+    recording = import_human_recording(
+        project,
+        project_dir,
+        utterance.utterance_id,
+        source,
+        source.name,
+    )
+    calls: list[str] = []
+
+    with pytest.raises(ValueError, match="grabación humana"):
+        generate_utterance(
+            project,
+            project_dir,
+            utterance.utterance_id,
+            tmp_path,
+            synthesizer=lambda *_args, **_kwargs: calls.append("speechnote"),
+            qwen_synthesizer=lambda *_args, **_kwargs: calls.append("qwen"),
+        )
+
+    assert calls == []
+    assert utterance.human_recording == recording
+    assert utterance.status == "ready"
+
+
+def test_text_change_warns_without_invalidating_human_audio(
+    make_wav, tmp_path: Path
+) -> None:
+    project = DialogueProject.new()
+    utterance = project.utterances[0]
+    utterance.text = "Texto original"
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    source = make_wav(tmp_path / "source.wav")
+    import_human_recording(
+        project,
+        project_dir,
+        utterance.utterance_id,
+        source,
+        source.name,
+    )
+
+    update_utterance(project, utterance.utterance_id, text="Texto corregido")
+
+    assert utterance.status == "ready"
+    assert utterance.audio_relative_path == utterance.human_recording.normalized_relative_path
+    assert human_recording_text_changed(utterance)
+
+
+def test_tts_and_pronunciation_changes_do_not_stale_human_audio(
+    make_wav, tmp_path: Path
+) -> None:
+    project = DialogueProject.new()
+    utterance = project.utterances[0]
+    utterance.text = "Texto"
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    source = make_wav(tmp_path / "source.wav")
+    import_human_recording(
+        project,
+        project_dir,
+        utterance.utterance_id,
+        source,
+        source.name,
+    )
+    original_path = utterance.audio_relative_path
+
+    update_speaker_tts(
+        project,
+        utterance.speaker_id,
+        SpeakerTTSConfig(
+            provider="qwen",
+            voice_id="serena",
+            generation_options={"temperature": 0.7, "seed": 9},
+        ),
+    )
+    update_utterance_tts_override(
+        project,
+        utterance.utterance_id,
+        UtteranceTTSOverride(generation_options={"temperature": 0.9}),
+    )
+    update_pronunciation_profile(project, PronunciationProfile.for_language("en"))
+
+    assert utterance.status == "ready"
+    assert utterance.audio_source_kind == "human_recording"
+    assert utterance.audio_relative_path == original_path

@@ -27,6 +27,7 @@ from .human_recordings import (
     SUPPORTED_HUMAN_AUDIO_TYPES,
     HumanRecordingError,
     delete_human_recording,
+    human_recording_text_changed,
     import_human_recording_bytes,
     set_utterance_audio_source,
 )
@@ -1184,7 +1185,7 @@ def _queue_speaker_widget_reset(speaker_id: str) -> None:
     st.session_state.speaker_widget_resets = sorted(pending)
 
 
-def _apply_speaker_widget_resets() -> None:
+def _apply_speaker_widget_resets(project: DialogueProject) -> None:
     pending = set(st.session_state.pop("speaker_widget_resets", []))
     for speaker_id in pending:
         prefixes = (
@@ -1196,6 +1197,12 @@ def _apply_speaker_widget_resets() -> None:
         for key in list(st.session_state):
             if any(key == prefix or key.startswith(prefix) for prefix in prefixes):
                 st.session_state.pop(key, None)
+        for utterance in project.utterances:
+            if utterance.speaker_id == speaker_id:
+                st.session_state.pop(
+                    f"utterance-audio-source-{utterance.utterance_id}",
+                    None,
+                )
 
 
 def _render_speakers(
@@ -1206,7 +1213,7 @@ def _render_speakers(
 ) -> None:
     st.markdown("## Hablantes")
     st.caption("Cada voz se aplica a todas las intervenciones de ese hablante.")
-    _apply_speaker_widget_resets()
+    _apply_speaker_widget_resets(project)
     speech_options, speech_labels = _model_options(project, diagnostics)
     current_speech_models = _speechnote_models(diagnostics)
     preserved_speech_models = st.session_state.get("speechnote_voice_catalog", {})
@@ -1265,6 +1272,7 @@ def _render_speakers(
                         voice_label=speech_labels.get(voice_id, voice_id),
                     )
                 update_speaker_tts(project, speaker.speaker_id, replacement)
+                _queue_speaker_widget_reset(speaker.speaker_id)
                 _reset_artifacts()
                 st.rerun()
             color_key = columns[2].selectbox(
@@ -2221,7 +2229,10 @@ def _render_utterances(
                     project,
                     utterance,
                     diagnostics,
-                    disabled=not utterance_capabilities.can_edit,
+                    disabled=(
+                        not utterance_capabilities.can_edit
+                        or utterance.audio_source_kind == "human_recording"
+                    ),
                 )
             with st.expander("Pronunciación"):
                 render_utterance_pronunciation(
@@ -2232,6 +2243,11 @@ def _render_utterances(
                 )
             if utterance.duration_seconds is not None:
                 st.caption(f"Duración · {utterance.duration_seconds:.2f} s")
+            if human_recording_text_changed(utterance):
+                st.warning(
+                    "El texto cambió después de asociar la grabación. "
+                    "Revisa que el audio todavía corresponda al guion."
+                )
             if capabilities.active_utterance_id == utterance.utterance_id:
                 st.info(f"Sintetizando intervención {utterance.order:02d}…")
             elif utterance.status in {"error", "stale"}:
@@ -2304,7 +2320,11 @@ def _render_utterances(
                 key=f"delete-{utterance.utterance_id}",
                 disabled=not utterance_capabilities.can_edit,
             ):
-                delete_utterance(project, utterance.utterance_id)
+                delete_utterance(
+                    project,
+                    utterance.utterance_id,
+                    project_dir=directory,
+                )
                 _reset_artifacts()
                 st.rerun()
     if st.button("＋ Añadir intervención", disabled=not capabilities.can_edit_project):

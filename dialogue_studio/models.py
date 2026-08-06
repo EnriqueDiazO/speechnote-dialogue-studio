@@ -364,6 +364,10 @@ class Utterance:
                 raise ValueError("Las reglas de intervención necesitan alcance utterance")
 
     def mark_stale(self) -> None:
+        if self.audio_source_kind == "human_recording":
+            self.error_message = None
+            self.updated_at = utc_now()
+            return
         if self.audio_relative_path or self.status == "ready":
             self.status = "stale"
         elif self.status != "generating":
