@@ -9,7 +9,9 @@ from dialogue_studio.audio import has_ffmpeg
 from dialogue_studio.human_recordings import (
     HumanRecordingError,
     HumanRecordingLimits,
+    delete_human_recording,
     import_human_recording,
+    set_utterance_audio_source,
     validate_human_recording_source,
 )
 from dialogue_studio.models import DialogueProject
@@ -211,3 +213,68 @@ def test_reimporting_identical_content_reuses_active_recording(
     assert second == first
     assert len(list((project_dir / "audio/human/original").iterdir())) == 1
     assert len(list((project_dir / "audio/human/normalized").iterdir())) == 1
+
+
+def test_successful_replacement_cleans_only_previous_managed_files(
+    make_wav, tmp_path: Path
+) -> None:
+    project = DialogueProject.new()
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    first_source = make_wav(tmp_path / "first.wav", duration=0.1)
+    second_source = make_wav(tmp_path / "second.wav", duration=0.2)
+    first = import_human_recording(
+        project,
+        project_dir,
+        project.utterances[0].utterance_id,
+        first_source,
+        first_source.name,
+    )
+
+    second = import_human_recording(
+        project,
+        project_dir,
+        project.utterances[0].utterance_id,
+        second_source,
+        second_source.name,
+    )
+
+    assert not (project_dir / first.original_relative_path).exists()
+    assert not (project_dir / first.normalized_relative_path).exists()
+    assert (project_dir / second.original_relative_path).is_file()
+    assert (project_dir / second.normalized_relative_path).is_file()
+
+
+def test_switch_preserves_recording_and_delete_removes_only_managed_audio(
+    make_wav, tmp_path: Path
+) -> None:
+    project = DialogueProject.new()
+    utterance = project.utterances[0]
+    utterance.text = "Guion que debe conservarse"
+    speaker_id = utterance.speaker_id
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    source = make_wav(tmp_path / "source.wav")
+    recording = import_human_recording(
+        project,
+        project_dir,
+        utterance.utterance_id,
+        source,
+        source.name,
+    )
+
+    set_utterance_audio_source(project, project_dir, utterance.utterance_id, "speechnote")
+    assert utterance.human_recording == recording
+    assert utterance.audio_relative_path is None
+    assert (project_dir / recording.original_relative_path).is_file()
+
+    set_utterance_audio_source(project, project_dir, utterance.utterance_id, "human_recording")
+    assert utterance.status == "ready"
+    delete_human_recording(project, project_dir, utterance.utterance_id)
+
+    assert utterance.text == "Guion que debe conservarse"
+    assert utterance.speaker_id == speaker_id
+    assert utterance.human_recording is None
+    assert utterance.status == "draft"
+    assert not (project_dir / recording.original_relative_path).exists()
+    assert not (project_dir / recording.normalized_relative_path).exists()

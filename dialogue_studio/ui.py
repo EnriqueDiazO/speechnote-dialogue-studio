@@ -23,6 +23,13 @@ from .export import (
     is_mp3_file,
     prepare_individual_mp3,
 )
+from .human_recordings import (
+    SUPPORTED_HUMAN_AUDIO_TYPES,
+    HumanRecordingError,
+    delete_human_recording,
+    import_human_recording_bytes,
+    set_utterance_audio_source,
+)
 from .models import (
     DialogueProject,
     SpeakerProfile,
@@ -99,6 +106,11 @@ STATUS_LABELS = {
     "ready": "Listo",
     "error": "Error",
     "stale": "Desactualizado",
+}
+AUDIO_SOURCE_LABELS = {
+    "speechnote": "Speech Note",
+    "qwen": "Qwen3-TTS",
+    "human_recording": "Grabación humana",
 }
 
 
@@ -353,6 +365,7 @@ def _utterance_capabilities(
             can_synthesize=(
                 capabilities.can_synthesize
                 and provider_available
+                and utterance.audio_source_kind != "human_recording"
                 and bool(utterance.text.strip())
                 and bool(tts.voice_id)
             ),
@@ -1934,6 +1947,218 @@ def _render_individual_exports(
             st.error(f"No se pudo crear el MP3 individual: {exc}")
 
 
+def _render_human_recording(
+    project: DialogueProject,
+    utterance: Utterance,
+    store: ProjectStore,
+    paths: AppPaths,
+    *,
+    disabled: bool,
+) -> None:
+    recording = utterance.human_recording
+    if recording is not None:
+        size_mib = recording.original_size_bytes / (1024 * 1024)
+        st.caption(
+            f"Archivo · {recording.original_filename}  |  "
+            f"Duración · {recording.duration_seconds:.2f} s  |  "
+            f"Formato · {recording.original_codec} ({recording.media_type})"
+        )
+        st.caption(
+            f"Original · {recording.original_sample_rate} Hz, "
+            f"{recording.original_channels} canal(es), {size_mib:.2f} MiB  |  "
+            "Normalización · lista, WAV PCM mono 48000 Hz  |  "
+            f"Importada · {recording.imported_at}"
+        )
+        project_dir = Path(st.session_state.project_dir) if st.session_state.project_dir else None
+        original = (
+            _safe_audio(project_dir, recording.original_relative_path)
+            if project_dir is not None
+            else None
+        )
+        normalized = (
+            _safe_audio(project_dir, recording.normalized_relative_path)
+            if project_dir is not None
+            else None
+        )
+        if normalized is not None:
+            st.audio(str(normalized), format="audio/wav")
+        else:
+            st.error(
+                f"Falta la grabación humana normalizada de la intervención {utterance.order}."
+            )
+        downloads = st.columns(2)
+        if original is not None:
+            with original.open("rb") as handle:
+                downloads[0].download_button(
+                    "Descargar original humano",
+                    data=handle,
+                    file_name=recording.original_filename,
+                    mime=recording.media_type,
+                    key=f"human-original-{utterance.utterance_id}",
+                    on_click="ignore",
+                    use_container_width=True,
+                )
+        if normalized is not None:
+            with normalized.open("rb") as handle:
+                downloads[1].download_button(
+                    "Descargar WAV normalizado",
+                    data=handle,
+                    file_name=f"grabacion-{utterance.order:02d}.wav",
+                    mime="audio/wav",
+                    key=f"human-normalized-{utterance.utterance_id}",
+                    on_click="ignore",
+                    use_container_width=True,
+                )
+
+    uploaded = st.file_uploader(
+        "Subir grabación" if recording is None else "Reemplazar grabación",
+        type=[suffix.lstrip(".") for suffix in SUPPORTED_HUMAN_AUDIO_TYPES],
+        key=f"human-upload-{utterance.utterance_id}",
+        disabled=disabled,
+        help="Importa un archivo existente; este control no activa el micrófono.",
+    )
+    replacement_confirmed = recording is None
+    if uploaded is not None and recording is not None:
+        replacement_confirmed = st.checkbox(
+            "Confirmo que deseo reemplazar la grabación activa",
+            key=f"human-replace-confirm-{utterance.utterance_id}",
+            disabled=disabled,
+        )
+    if uploaded is not None and st.button(
+        "Importar grabación" if recording is None else "Reemplazar grabación",
+        key=f"human-import-{utterance.utterance_id}",
+        type="primary",
+        disabled=disabled or not replacement_confirmed,
+    ):
+        try:
+            directory = _ensure_saved(store)
+            with st.spinner("Validando y normalizando grabación…"):
+                import_human_recording_bytes(
+                    project,
+                    directory,
+                    utterance.utterance_id,
+                    uploaded.getvalue(),
+                    uploaded.name,
+                    paths.temporary,
+                )
+                store.save(project, directory)
+            _reset_artifacts()
+            _request_project_widget_reset()
+            st.toast("Grabación humana lista")
+            st.rerun()
+        except (OSError, RuntimeError, ValueError, HumanRecordingError) as exc:
+            st.error(str(exc))
+
+    if recording is not None:
+        confirm_delete = st.checkbox(
+            "Confirmo que deseo eliminar los archivos administrados de esta grabación",
+            key=f"human-delete-confirm-{utterance.utterance_id}",
+            disabled=disabled,
+        )
+        if st.button(
+            "Eliminar grabación",
+            key=f"human-delete-{utterance.utterance_id}",
+            disabled=disabled or not confirm_delete,
+        ):
+            try:
+                directory = _ensure_saved(store)
+                delete_human_recording(
+                    project,
+                    directory,
+                    utterance.utterance_id,
+                )
+                store.save(project, directory)
+                _reset_artifacts()
+                _request_project_widget_reset()
+                st.toast("Grabación eliminada")
+                st.rerun()
+            except (OSError, RuntimeError, ValueError, HumanRecordingError) as exc:
+                st.error(str(exc))
+
+
+def _render_utterance_audio_source(
+    project: DialogueProject,
+    utterance: Utterance,
+    store: ProjectStore,
+    paths: AppPaths,
+    *,
+    disabled: bool,
+) -> None:
+    source_key = f"utterance-audio-source-{utterance.utterance_id}"
+    selected = st.selectbox(
+        "Origen del audio",
+        list(AUDIO_SOURCE_LABELS),
+        index=list(AUDIO_SOURCE_LABELS).index(utterance.audio_source_kind),
+        format_func=lambda value: AUDIO_SOURCE_LABELS[value],
+        key=source_key,
+        disabled=disabled,
+    )
+    if selected != utterance.audio_source_kind:
+        needs_confirmation = (
+            utterance.audio_source_kind == "human_recording"
+            and utterance.human_recording is not None
+            and selected != "human_recording"
+        )
+        if needs_confirmation:
+            st.warning("Esta intervención utiliza una grabación humana.")
+            action = st.radio(
+                "Al cambiar el origen",
+                ("conservar", "eliminar", "cancelar"),
+                format_func=lambda value: {
+                    "conservar": "Cambiar origen y conservar grabación",
+                    "eliminar": "Cambiar origen y eliminar grabación",
+                    "cancelar": "Cancelar",
+                }[value],
+                key=f"human-source-action-{utterance.utterance_id}",
+                disabled=disabled,
+            )
+            if st.button(
+                "Confirmar cambio de origen",
+                key=f"human-source-confirm-{utterance.utterance_id}",
+                disabled=disabled,
+            ):
+                if action == "cancelar":
+                    _request_project_widget_reset()
+                    st.rerun()
+                directory = _ensure_saved(store)
+                set_utterance_audio_source(
+                    project,
+                    directory,
+                    utterance.utterance_id,
+                    selected,
+                    delete_preserved_recording=action == "eliminar",
+                )
+                store.save(project, directory)
+                _reset_artifacts()
+                _request_project_widget_reset()
+                st.rerun()
+        else:
+            directory = _ensure_saved(store)
+            set_utterance_audio_source(
+                project,
+                directory,
+                utterance.utterance_id,
+                selected,
+            )
+            store.save(project, directory)
+            _reset_artifacts()
+            _request_project_widget_reset()
+            st.rerun()
+
+    if utterance.audio_source_kind == "human_recording":
+        st.info(
+            "Esta intervención utiliza una grabación humana; "
+            "la generación TTS está desactivada."
+        )
+        _render_human_recording(
+            project,
+            utterance,
+            store,
+            paths,
+            disabled=disabled,
+        )
+
+
 def _render_utterances(
     project: DialogueProject,
     store: ProjectStore,
@@ -1984,6 +2209,13 @@ def _render_utterances(
                     speaker_id=selected_speaker,
                 )
                 _reset_artifacts()
+            _render_utterance_audio_source(
+                project,
+                utterance,
+                store,
+                paths,
+                disabled=not utterance_capabilities.can_edit,
+            )
             with st.expander("Override de voz"):
                 _render_utterance_tts_override(
                     project,

@@ -11,12 +11,20 @@ import sys
 import tempfile
 from array import array
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
 from .audio import AudioInfo, normalize_audio, probe_audio, probe_wave, sha256_file
-from .models import DialogueProject, HumanRecording, utc_now
+from .models import (
+    AUDIO_SOURCE_KINDS,
+    DialogueProject,
+    HumanRecording,
+    Utterance,
+    UtteranceTTSOverride,
+    utc_now,
+)
 from .paths import safe_write_path
 
 SUPPORTED_HUMAN_AUDIO_TYPES = {
@@ -221,6 +229,57 @@ def _managed_copy(source: Path, partial: Path) -> None:
         raise HumanRecordingError(f"No se pudo conservar la grabación original: {exc}") from exc
 
 
+def _utterance(project: DialogueProject, utterance_id: str) -> Utterance:
+    selected = next(
+        (item for item in project.utterances if item.utterance_id == utterance_id),
+        None,
+    )
+    if selected is None:
+        raise HumanRecordingError("La intervención seleccionada ya no existe")
+    return selected
+
+
+def _recording_is_referenced(
+    project: DialogueProject,
+    recording: HumanRecording,
+    *,
+    excluding_utterance_id: str,
+) -> bool:
+    return any(
+        item.utterance_id != excluding_utterance_id
+        and item.human_recording is not None
+        and (
+            item.human_recording.original_relative_path == recording.original_relative_path
+            or item.human_recording.normalized_relative_path
+            == recording.normalized_relative_path
+        )
+        for item in project.utterances
+    )
+
+
+def _delete_recording_files(
+    project: DialogueProject,
+    project_dir: Path,
+    recording: HumanRecording,
+    *,
+    excluding_utterance_id: str,
+) -> None:
+    if _recording_is_referenced(
+        project,
+        recording,
+        excluding_utterance_id=excluding_utterance_id,
+    ):
+        return
+    for relative in (
+        recording.original_relative_path,
+        recording.normalized_relative_path,
+    ):
+        candidate = safe_write_path(project_dir, relative)
+        if candidate.is_symlink():
+            raise HumanRecordingError("No se elimina un enlace simbólico administrado")
+        candidate.unlink(missing_ok=True)
+
+
 def import_human_recording(
     project: DialogueProject,
     project_dir: Path,
@@ -234,12 +293,7 @@ def import_human_recording(
 ) -> HumanRecording:
     """Validate and atomically associate one managed original and normalized WAV."""
 
-    utterance = next(
-        (item for item in project.utterances if item.utterance_id == utterance_id),
-        None,
-    )
-    if utterance is None:
-        raise HumanRecordingError("La intervención seleccionada ya no existe")
+    utterance = _utterance(project, utterance_id)
     validated = validate_human_recording_source(
         source,
         original_filename,
@@ -252,6 +306,7 @@ def import_human_recording(
         and utterance.human_recording.original_sha256 == original_digest
     ):
         return utterance.human_recording
+    previous_recording = utterance.human_recording
 
     token = str(uuid4())
     original_relative = f"audio/human/original/{token}{validated.extension}"
@@ -319,8 +374,166 @@ def import_human_recording(
         utterance.error_message = None
         utterance.updated_at = utc_now()
         project.touch()
+        if previous_recording is not None and previous_recording != recording:
+            # The new association is valid; an orphan is safer than rolling it back.
+            with suppress(OSError, ValueError, HumanRecordingError):
+                _delete_recording_files(
+                    project,
+                    project_dir,
+                    previous_recording,
+                    excluding_utterance_id=utterance_id,
+                )
         return recording
     except Exception:
         for path in (*created, original_partial, normalized_partial):
             path.unlink(missing_ok=True)
         raise
+
+
+def import_human_recording_bytes(
+    project: DialogueProject,
+    project_dir: Path,
+    utterance_id: str,
+    payload: bytes,
+    original_filename: str,
+    temporary_root: Path,
+    *,
+    limits: HumanRecordingLimits = DEFAULT_HUMAN_RECORDING_LIMITS,
+) -> HumanRecording:
+    """Stage an uploaded payload without ever persisting its temporary path."""
+
+    if not payload:
+        raise HumanRecordingError("El archivo de audio está vacío")
+    if len(payload) > limits.max_size_bytes:
+        maximum_mib = limits.max_size_bytes / (1024 * 1024)
+        raise HumanRecordingError(
+            f"La grabación excede el límite local de {maximum_mib:g} MiB"
+        )
+    staging = safe_write_path(
+        temporary_root,
+        Path("human-imports") / f"{uuid4()}.upload",
+    )
+    staging.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        with staging.open("xb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        return import_human_recording(
+            project,
+            project_dir,
+            utterance_id,
+            staging,
+            original_filename,
+            limits=limits,
+        )
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+def set_utterance_audio_source(
+    project: DialogueProject,
+    project_dir: Path,
+    utterance_id: str,
+    source_kind: str,
+    *,
+    delete_preserved_recording: bool = False,
+) -> Utterance:
+    """Switch source explicitly while preserving a human recording by default."""
+
+    if source_kind not in AUDIO_SOURCE_KINDS:
+        raise HumanRecordingError(f"Origen de audio desconocido: {source_kind}")
+    utterance = _utterance(project, utterance_id)
+    previous_kind = utterance.audio_source_kind
+    recording = utterance.human_recording
+    if source_kind == previous_kind and not delete_preserved_recording:
+        return utterance
+
+    if source_kind == "human_recording":
+        utterance.audio_source_kind = "human_recording"
+        if recording is None:
+            utterance.audio_relative_path = None
+            utterance.duration_seconds = None
+            utterance.sha256 = None
+            utterance.audio_fingerprint = None
+            utterance.status = "draft"
+            utterance.error_message = None
+        else:
+            normalized = safe_write_path(project_dir, recording.normalized_relative_path)
+            if normalized.is_file() and not normalized.is_symlink():
+                try:
+                    valid = probe_wave(normalized).is_master_format
+                except RuntimeError:
+                    valid = False
+            else:
+                valid = False
+            utterance.audio_relative_path = recording.normalized_relative_path if valid else None
+            utterance.duration_seconds = recording.duration_seconds if valid else None
+            utterance.sha256 = recording.normalized_sha256 if valid else None
+            utterance.audio_fingerprint = recording.normalized_sha256 if valid else None
+            utterance.status = "ready" if valid else "error"
+            utterance.error_message = (
+                None
+                if valid
+                else f"Falta la grabación humana normalizada de la intervención {utterance.order}"
+            )
+    else:
+        if delete_preserved_recording and recording is not None:
+            _delete_recording_files(
+                project,
+                project_dir,
+                recording,
+                excluding_utterance_id=utterance_id,
+            )
+            utterance.human_recording = None
+        if previous_kind == "human_recording":
+            utterance.audio_relative_path = None
+            utterance.duration_seconds = None
+            utterance.sha256 = None
+            utterance.audio_fingerprint = None
+            utterance.status = "draft"
+            utterance.error_message = None
+        else:
+            utterance.mark_stale()
+        base = project.speaker(utterance.speaker_id).tts_config
+        utterance.tts_override = (
+            None
+            if source_kind == base.provider
+            else UtteranceTTSOverride(provider=source_kind)  # type: ignore[arg-type]
+        )
+        utterance.audio_source_kind = source_kind  # type: ignore[assignment]
+    utterance.updated_at = utc_now()
+    project.touch()
+    return utterance
+
+
+def delete_human_recording(
+    project: DialogueProject,
+    project_dir: Path,
+    utterance_id: str,
+) -> None:
+    """Remove only managed recording files and keep script and speaker data."""
+
+    utterance = _utterance(project, utterance_id)
+    recording = utterance.human_recording
+    if recording is None:
+        return
+    _delete_recording_files(
+        project,
+        project_dir,
+        recording,
+        excluding_utterance_id=utterance_id,
+    )
+    was_active = utterance.audio_source_kind == "human_recording"
+    utterance.human_recording = None
+    if was_active:
+        base_provider = project.speaker(utterance.speaker_id).tts_config.provider
+        utterance.audio_source_kind = base_provider
+        utterance.audio_relative_path = None
+        utterance.duration_seconds = None
+        utterance.sha256 = None
+        utterance.audio_fingerprint = None
+        utterance.status = "draft"
+        utterance.error_message = None
+    utterance.updated_at = utc_now()
+    project.touch()

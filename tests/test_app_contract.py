@@ -155,6 +155,28 @@ def test_editing_remains_available_when_speechnote_is_unavailable(
     assert len(app.session_state.project.utterances) == 2
 
 
+def test_human_recording_source_uses_file_import_and_disables_tts(
+    monkeypatch, tmp_path: Path
+) -> None:
+    paths = AppPaths(tmp_path / "Música")
+    monkeypatch.setattr(ui.AppPaths, "discover", classmethod(lambda cls: paths))
+    monkeypatch.setattr(ui, "system_diagnostics", lambda: _diagnostics(tts_available=True))
+    app = AppTest.from_file("app.py", default_timeout=30).run()
+    utterance = app.session_state.project.utterances[0]
+    source_key = f"utterance-audio-source-{utterance.utterance_id}"
+
+    _keyed(app.selectbox, source_key).select("human_recording").run()
+
+    utterance = app.session_state.project.utterances[0]
+    assert utterance.audio_source_kind == "human_recording"
+    assert _keyed(app.button, f"generate-{utterance.utterance_id}").disabled
+    assert app.get("file_uploader")
+    assert any(
+        "no activa el micrófono" in str(item.help).lower()
+        for item in app.get("file_uploader")
+    )
+
+
 def test_speechnote_refresh_preserves_last_seen_unassigned_voices_when_closed(
     monkeypatch, tmp_path: Path
 ) -> None:

@@ -351,9 +351,10 @@ class Utterance:
             raise ValueError(f"Origen de audio desconocido: {self.audio_source_kind}")
         if self.human_recording is not None:
             self.human_recording.validate()
-            if self.audio_source_kind != "human_recording":
-                raise ValueError("Una grabación humana activa necesita su origen de audio")
-            if self.audio_relative_path != self.human_recording.normalized_relative_path:
+            if (
+                self.audio_source_kind == "human_recording"
+                and self.audio_relative_path != self.human_recording.normalized_relative_path
+            ):
                 raise ValueError("El segmento activo no coincide con la grabación normalizada")
         if self.tts_override is not None:
             self.tts_override.validate()
