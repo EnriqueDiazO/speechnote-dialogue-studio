@@ -231,11 +231,35 @@ def test_individual_export_names_paths_and_keys_are_safe_and_uuid_scoped(tmp_pat
     assert first_name == "algebra_redes_intervencion_01_estudiante_uno.wav"
     assert second_name == "algebra_redes_intervencion_02_estudiante_uno.mp3"
     assert "/" not in first_name and "\\" not in first_name and ".." not in first_name
-    assert first_path != second_path
+    assert first_path == second_path
     assert tmp_path.resolve() in first_path.parents
     assert individual_export_widget_key(first.utterance_id, "wav") != (
         individual_export_widget_key(second.utterance_id, "wav")
     )
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="FFmpeg no disponible")
+def test_individual_mp3_cache_deduplicates_identical_normalized_audio_by_hash(
+    make_wav, tmp_path: Path
+) -> None:
+    project = DialogueProject.sample()
+    source = make_wav(tmp_path / "same.wav", duration=0.1)
+
+    first, first_reused = prepare_individual_mp3(
+        source,
+        tmp_path / "temporary",
+        project.utterances[0].utterance_id,
+    )
+    second, second_reused = prepare_individual_mp3(
+        source,
+        tmp_path / "temporary",
+        project.utterances[1].utterance_id,
+    )
+
+    assert not first_reused
+    assert second_reused
+    assert second == first
+    assert len(list((tmp_path / "temporary").rglob("*.mp3"))) == 1
 
 
 def test_reordering_keeps_uuid_export_association_and_duplicate_has_new_identity(

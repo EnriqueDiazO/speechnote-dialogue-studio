@@ -57,13 +57,13 @@ def individual_mp3_path(
     utterance_id: str,
     source_sha256: str,
 ) -> Path:
-    """Resolve the cached MP3 path without using order or user-provided names."""
+    """Resolve a content-addressed MP3 cache path for a normalized WAV."""
 
     UUID(utterance_id)
     digest = source_sha256.lower()
     if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
         raise ValueError("La huella del WAV no es válida")
-    relative = INDIVIDUAL_EXPORT_ROOT / utterance_id / f"{digest}.mp3"
+    relative = INDIVIDUAL_EXPORT_ROOT / f"{digest}.mp3"
     return safe_write_path(temporary_root, relative)
 
 

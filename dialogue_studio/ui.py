@@ -1937,9 +1937,13 @@ def _render_individual_exports(
     )
     wav_key = individual_export_widget_key(utterance.utterance_id, "wav")
     mp3_key = individual_export_widget_key(utterance.utterance_id, "mp3")
+    human = utterance.audio_source_kind == "human_recording"
+    wav_label = "WAV normalizado" if human else "Crear WAV"
+    mp3_download_label = "Descargar MP3 derivado" if human else "Descargar MP3"
+    mp3_create_label = "Crear MP3 derivado" if human else "Crear MP3"
     if audio is None:
         column_wav.download_button(  # type: ignore[attr-defined]
-            "Crear WAV",
+            wav_label,
             data=b"",
             file_name=wav_name,
             mime="audio/wav",
@@ -1951,7 +1955,7 @@ def _render_individual_exports(
         source = individual_wav_source(audio)
         with source.open("rb") as handle:
             column_wav.download_button(  # type: ignore[attr-defined]
-                "Crear WAV",
+                wav_label,
                 data=handle,
                 file_name=wav_name,
                 mime="audio/wav",
@@ -1964,7 +1968,7 @@ def _render_individual_exports(
     if cached_mp3 is not None:
         with cached_mp3.open("rb") as handle:
             column_mp3.download_button(  # type: ignore[attr-defined]
-                "Descargar MP3",
+                mp3_download_label,
                 data=handle,
                 file_name=mp3_name,
                 mime="audio/mpeg",
@@ -1980,7 +1984,7 @@ def _render_individual_exports(
         and not capabilities.has_active_synthesis
     )
     if column_mp3.button(  # type: ignore[attr-defined]
-        "Crear MP3",
+        mp3_create_label,
         key=f"intervention-create-mp3-{utterance.utterance_id}",
         disabled=not can_create_mp3,
         use_container_width=True,
