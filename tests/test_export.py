@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from dialogue_studio.ambient import import_ambient_track
 from dialogue_studio.audio import (
     AudioError,
     concatenate_waves,
@@ -20,7 +21,9 @@ from dialogue_studio.export import (
     individual_mp3_path,
     individual_wav_source,
     is_mp3_file,
+    mixed_master_mp3_path,
     prepare_individual_mp3,
+    prepare_mixed_master_mp3,
 )
 from dialogue_studio.human_recordings import import_human_recording
 from dialogue_studio.models import DialogueProject
@@ -69,7 +72,7 @@ def test_portable_zip_manifest_scripts_and_deterministic_order(make_wav, tmp_pat
         assert names == sorted(names)
         assert "speech-dialogue-project/project.json" in names
         assert "speech-dialogue-project/manifest.json" in names
-        assert "speech-dialogue-project/exports/dialogue.wav" in names
+        assert "speech-dialogue-project/exports/master-voice.wav" in names
         assert "speech-dialogue-project/script/dialogue.txt" in names
         assert len([name for name in names if "/audio/generated/" in name]) == 3
         portable = json.loads(archive.read("speech-dialogue-project/project.json"))
@@ -115,7 +118,7 @@ def test_zip_without_audio_marks_pending_and_keeps_script(make_wav, tmp_path: Pa
     with zipfile.ZipFile(destination) as archive:
         names = archive.namelist()
         assert "speech-dialogue-project/script/dialogue.txt" in names
-        assert "speech-dialogue-project/exports/dialogue.wav" not in names
+        assert "speech-dialogue-project/exports/master-voice.wav" not in names
         assert not any("/audio/generated/" in name for name in names)
 
 
@@ -301,3 +304,82 @@ def test_individual_mp3_failure_is_reported_without_partial_artifact(
             project.utterances[0].utterance_id,
         )
     assert not list((tmp_path / "temporary").rglob("*.mp3"))
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="FFmpeg no disponible")
+def test_mixed_master_mp3_is_derived_and_cached_by_wav_hash(
+    make_wav, tmp_path: Path
+) -> None:
+    mixed = make_wav(tmp_path / "master-mixed.wav", duration=0.16)
+    cache_root = tmp_path / "cache"
+
+    first, first_reused = prepare_mixed_master_mp3(mixed, cache_root)
+    first_mtime = first.stat().st_mtime_ns
+    second, second_reused = prepare_mixed_master_mp3(mixed, cache_root)
+
+    assert not first_reused
+    assert second_reused
+    assert second == first == mixed_master_mp3_path(cache_root, sha256_file(mixed))
+    assert second.stat().st_mtime_ns == first_mtime
+    assert is_mp3_file(second)
+    assert probe_audio(second).codec == "mp3"
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="FFmpeg no disponible")
+def test_zip_includes_referenced_ambience_and_distinct_mixed_masters(
+    make_wav, tmp_path: Path
+) -> None:
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    project, voice_master = _ready_project(make_wav, project_dir)
+    ambient_source = make_wav(
+        tmp_path / "lluvia.flac.wav",
+        duration=0.12,
+        rate=24_000,
+        channels=2,
+    )
+    ambient = import_ambient_track(
+        project,
+        project_dir,
+        ambient_source,
+        "lluvia.wav",
+    )
+    mixed_master = make_wav(
+        project_dir / "exports" / "mixed-source.wav",
+        duration=0.3,
+    )
+    mixed_mp3, _ = prepare_mixed_master_mp3(
+        mixed_master,
+        project_dir / "exports",
+    )
+    destination = project_dir / "exports" / "ambient-project.zip"
+
+    _, manifest = export_project_zip(
+        project,
+        project_dir,
+        destination,
+        master_wav=voice_master,
+        mixed_wav=mixed_master,
+        mixed_mp3=mixed_mp3,
+    )
+
+    by_role = {item["role"]: item for item in manifest["files"]}
+    assert manifest["ambient_track"]["original_filename"] == "lluvia.wav"
+    assert by_role["ambient-original"]["sha256"] == ambient.original_sha256
+    assert by_role["ambient-normalized"]["sha256"] == ambient.normalized_sha256
+    assert by_role["master-voice"]["path"] == "exports/master-voice.wav"
+    assert by_role["master-mixed"]["path"] == "exports/master-mixed.wav"
+    assert by_role["master-mixed-mp3"]["path"] == "exports/master-mixed.mp3"
+    with zipfile.ZipFile(destination) as archive:
+        names = archive.namelist()
+        assert f"speech-dialogue-project/{ambient.original_relative_path}" in names
+        assert f"speech-dialogue-project/{ambient.normalized_relative_path}" in names
+        assert "speech-dialogue-project/exports/master-voice.wav" in names
+        assert "speech-dialogue-project/exports/master-mixed.wav" in names
+        assert "speech-dialogue-project/exports/master-mixed.mp3" in names
+        assert not any(name.endswith(".partial") for name in names)
+        assert not any("mixed-master-exports" in name for name in names)
+        portable = DialogueProject.from_dict(
+            json.loads(archive.read("speech-dialogue-project/project.json"))
+        )
+    assert portable.ambient_track == ambient

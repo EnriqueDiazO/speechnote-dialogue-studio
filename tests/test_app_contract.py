@@ -6,6 +6,7 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 import dialogue_studio.ui as ui
+from dialogue_studio.ambient import import_ambient_track
 from dialogue_studio.audio import AudioInfo, has_ffmpeg
 from dialogue_studio.human_recordings import import_human_recording
 from dialogue_studio.paths import AppPaths
@@ -217,6 +218,63 @@ def test_human_recording_downloads_distinguish_original_normalized_and_mp3(
         app.button,
         f"intervention-create-mp3-{utterance.utterance_id}",
     ).label == "Crear MP3 derivado"
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="FFmpeg no disponible")
+def test_ambient_controls_preview_and_mixed_exports_are_distinct(
+    monkeypatch, make_wav, tmp_path: Path
+) -> None:
+    paths = AppPaths(tmp_path / "Música")
+    monkeypatch.setattr(ui.AppPaths, "discover", classmethod(lambda cls: paths))
+    monkeypatch.setattr(ui, "system_diagnostics", lambda: _diagnostics(tts_available=False))
+    app = AppTest.from_file("app.py", default_timeout=30).run()
+    _button(app, "Guardar proyecto").click().run()
+    project = app.session_state.project
+    directory = Path(app.session_state.project_dir)
+    source = make_wav(tmp_path / "biblioteca.wav", duration=0.12)
+    track = import_ambient_track(project, directory, source, source.name)
+    voice = make_wav(directory / "exports" / "master-voice-source.wav", duration=0.3)
+    app.session_state.master_wav = str(voice)
+    app.run()
+
+    assert not app.exception
+    assert any(
+        "La voz siempre tendrá prioridad sobre el fondo" in item.value
+        for item in app.info
+    )
+    assert _keyed(app.selectbox, f"ambient-mode-{project.project_id}").value == "loop"
+    assert _keyed(app.slider, f"ambient-gain-{project.project_id}").value == -24
+    assert _keyed(app.checkbox, f"ambient-ducking-{project.project_id}").value
+    assert _keyed(
+        app.download_button,
+        f"ambient-original-{project.project_id}",
+    ).label == "Pista ambiental original"
+    assert _keyed(
+        app.download_button,
+        f"ambient-normalized-{project.project_id}",
+    ).label == "Pista ambiental normalizada"
+
+    _button(app, "Generar vista previa (20 s)").click().run()
+    preview = Path(app.session_state.ambient_preview)
+    assert preview.is_file()
+    assert ui.probe_wave(preview).duration_seconds == pytest.approx(0.3, abs=1 / 48_000)
+
+    _button(app, "Generar master mezclado").click().run()
+    mixed = Path(app.session_state.master_mixed_wav)
+    assert mixed.is_file()
+    assert mixed != voice
+    assert _button(app, "Crear MP3 mezclado")
+    assert any("Voz sin fondo" in item.value for item in app.markdown)
+    assert any("Versión mezclada" in item.value for item in app.markdown)
+
+    _button(app, "Crear MP3 mezclado").click().run()
+    mixed_mp3 = Path(app.session_state.master_mixed_mp3)
+    assert mixed_mp3.is_file()
+    assert any(
+        item.label == "Descargar versión mezclada (MP3)"
+        for item in app.download_button
+    )
+    assert project.ambient_track == track
 
 
 def test_speechnote_refresh_preserves_last_seen_unassigned_voices_when_closed(
