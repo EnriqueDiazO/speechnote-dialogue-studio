@@ -1,6 +1,6 @@
 # Formato de proyecto
 
-SpeechNote Dialogue Studio usa `schema_version: 2`. El archivo `project.json` está serializado en
+SpeechNote Dialogue Studio usa `schema_version: 3`. El archivo `project.json` está serializado en
 UTF-8, con claves ordenadas e indentación de dos espacios. Un lector debe rechazar versiones
 futuras que no entienda y puede ignorar campos opcionales conocidos ausentes.
 
@@ -16,6 +16,7 @@ El objeto raíz contiene:
 - `pronunciation_profile`: idioma y políticas de matemáticas, siglas, números, unidades y
   puntuación.
 - `pronunciation_rules`: sólo reglas creadas o modificadas por el usuario en este proyecto.
+- `ambient_track`: pista ambiental opcional, única y de alcance de proyecto.
 - `created_at`, `updated_at`: marcas ISO 8601.
 
 Cada perfil de hablante contiene `speaker_id`, `name`, `model_id`, `model_label`, `color_key` y
@@ -33,7 +34,7 @@ Un proyecto antiguo sin `tts` se interpreta en memoria como `provider: speechnot
 `model_id` como voz. Abrirlo no reescribe el archivo; los campos nuevos aparecen sólo cuando el
 usuario guarda explícitamente.
 
-Los proyectos con `schema_version: 1` se migran en memoria al abrirlos. El origen de audio de cada
+Los proyectos con `schema_version: 1` o `2` se migran en memoria al abrirlos. El origen de audio de cada
 intervención se deriva de su proveedor TTS efectivo y el archivo original no se reescribe hasta
 que el usuario guarda explícitamente.
 
@@ -53,6 +54,13 @@ intervención puede conservar `human_recording` con nombre visible, rutas relati
 del WAV normalizado, tipos y parámetros de audio, tamaños, hashes, duración y fecha de importación.
 Las rutas humanas se limitan a `audio/human/original/` y `audio/human/normalized/`; nunca pueden
 ser absolutas, atravesar directorios ni terminar en `.partial`.
+
+Desde la versión 3, `ambient_track` contiene `enabled`, nombre original, rutas relativas del
+original y el WAV normalizado, hashes, duración y metadatos del formato importado. También
+persiste la política de mezcla: `loop_mode` (`once`, `loop` o `trim`), offset, ganancia, ducking,
+reducción, attack, release, fades, limitador y crossfade. Las rutas se limitan a
+`audio/ambient/original/` y `audio/ambient/normalized/`. Los estados transitorios de mezcla y
+vista previa no se serializan.
 
 `generating` se admite al leer proyectos antiguos, pero representa exclusivamente un instante de
 ejecución. Al guardar, se serializa como `stale` recuperable; identificadores como `busy`,
@@ -75,6 +83,11 @@ Los archivos de `audio/raw/` son las salidas inalteradas del proveedor: Speech N
 y un canal. El master se construye con `wave` sobre esos segmentos e inserta silencio sólo entre
 intervenciones.
 
+El master de voz es una entrada inmutable para la mezcla ambiental. FFmpeg produce otro WAV PCM
+mono a 48000 Hz con duración exacta, sidechain compression para el ducking y limitador opcional.
+El MP3 mezclado usa caché dirigida por el SHA-256 del WAV derivado. Ninguna operación ambiental
+usa GPU ni modifica el original, el normalizado o el master de voz.
+
 La aplicación conserva tomas anteriores al regenerar y calcula SHA-256 de cada segmento y de los
 exports. El MP3 opcional usa `libmp3lame`, 192 kbps, 48000 Hz y mono.
 
@@ -92,23 +105,30 @@ speech-dialogue-project/
 ├── README.md
 ├── audio/
 │   ├── generated/
-│   └── human/
+│   ├── human/
+│       ├── original/
+│       └── normalized/
+│   └── ambient/
 │       ├── original/
 │       └── normalized/
 ├── exports/
-│   ├── dialogue.wav       # sólo si se construyó
-│   └── dialogue.mp3       # sólo si se generó
+│   ├── master-voice.wav       # sólo si se construyó
+│   ├── master-voice.mp3       # opcional
+│   ├── master-mixed.wav       # sólo si se mezcló
+│   └── master-mixed.mp3       # opcional y derivado por hash
 └── script/
     ├── dialogue.txt
     └── dialogue.md
 ```
 
 El `project.json` interno remapea los segmentos TTS a `audio/generated/` y conserva las rutas
-humanas administradas. `manifest.json` registra el
+humanas y ambientales administradas. `manifest.json` registra el
 formato, versión, proyecto, perfil y reglas de pronunciación, voces, intervenciones, pausa y la
 lista de archivos. Los guiones conservan el texto escrito; la metadata conserva también el texto
 hablado derivado. Cada entrada de
 archivo incluye `path`, `role`, `size`, `sha256`, `media_type` y `duration_seconds` cuando aplica.
-También incluye `human_recordings` con la intervención, nombre original, hashes y duración.
+También incluye `human_recordings` con la intervención, nombre original, hashes y duración, y un
+resumen `ambient_track` cuando corresponde. Los roles `master-voice`, `master-mixed`,
+`ambient-original` y `ambient-normalized` evitan confundir originales con derivados.
 El orden y las marcas internas del ZIP son deterministas; no se incluyen modelos de voz ni
 archivos externos, no referenciados o `.partial` del proyecto.

@@ -2,7 +2,8 @@
 
 Estudio local en Streamlit para escribir diálogos con varios hablantes, elegir Speech Note o
 Qwen3-TTS por personaje o intervención, importar grabaciones humanas hechas fuera de la
-aplicación y ensamblar un WAV maestro. El texto y el audio permanecen en el equipo. Speech Note se
+aplicación, ensamblar un WAV maestro y mezclarlo con una pista ambiental. El texto y el audio
+permanecen en el equipo. Speech Note se
 controla por la CLI de su Flatpak y Qwen se ejecuta en un servicio local aislado que sólo escucha
 en `127.0.0.1`.
 
@@ -78,8 +79,11 @@ modelo al validar el runtime.
    conversión individual con FFmpeg y muestra su descarga sin volver a sintetizar.
 7. Cuando todas estén listas, pulsa **Construir diálogo**. El master usa PCM de 16 bits,
    48 kHz, mono, y la pausa configurada entre intervenciones.
-8. Escucha el resultado, descarga WAV, crea el MP3 opcional o exporta el proyecto ZIP portable.
-9. Guarda para reabrir el proyecto desde la barra lateral.
+8. En **Pista ambiental y efectos**, importa un fondo, elige una vez, loop o recorte, ajusta
+   ganancia y ducking, y escucha una vista previa. La voz sin fondo nunca se sobrescribe.
+9. Genera la versión mezclada, descarga WAV o crea su MP3 bajo demanda, y exporta el proyecto ZIP
+   portable con los masters claramente separados.
+10. Guarda para reabrir el proyecto desde la barra lateral.
 
 No cierres Speech Note mientras una voz Piper está trabajando. Las síntesis se ejecutan de forma
 secuencial; nunca se lanzan dos a la vez, incluso al comparar varias voces Qwen.
@@ -87,6 +91,11 @@ secuencial; nunca se lanzan dos a la vez, incluso al comparar varias voces Qwen.
 La importación humana admite WAV, MP3, M4A, AAC, FLAC, OGG y Opus cuando FFmpeg puede
 decodificarlos. Conserva el archivo original y crea un WAV PCM mono a 48 kHz para reproducción y
 mezcla. Esta fase no graba desde el micrófono. Consulta [docs/HUMAN_RECORDINGS.md](docs/HUMAN_RECORDINGS.md).
+
+La pista ambiental admite los mismos formatos decodificables, conserva el original y mezcla con
+FFmpeg en CPU. El valor inicial es -24 dB y el ducking reduce el fondo mientras hay voz; los loops
+usan crossfade y terminan exactamente con el master de voz. Consulta
+[docs/AMBIENT_TRACKS.md](docs/AMBIENT_TRACKS.md).
 
 El modelo Qwen instalado es `Qwen3-TTS-12Hz-0.6B-CustomVoice`. Permite nueve voces, once idiomas
 y controles de sampling. Aunque la API pública acepta `instruct`, la implementación 0.1.1 fuerza
@@ -108,12 +117,16 @@ La raíz se descubre con `xdg-user-dir MUSIC`, no se asume `~/Music`:
 │   ├── audio/normalized/             # segmentos TTS normalizados
 │   ├── audio/human/original/         # archivos humanos preservados
 │   ├── audio/human/normalized/       # WAV humanos para mezcla
+│   ├── audio/ambient/original/       # pista ambiental preservada
+│   ├── audio/ambient/normalized/     # WAV ambiental mono a 48 kHz
 │   └── exports/
 ├── config/
 │   ├── pronunciation-dictionary.json
 │   ├── pronunciation-pending-terms.json
 │   └── qwen-gpu-safety-policy.json
-├── temporary/qwen-previews/
+├── temporary/
+│   ├── qwen-previews/
+│   └── ambient-previews/             # derivados transitorios de hasta 20 s
 └── runtime/                  # PID, log y lock de arranque del servicio; nunca del proyecto
 ```
 
@@ -172,5 +185,6 @@ esté cerrado.
 Incluye edición multi-hablante, dos proveedores combinables, pronunciación científica y matemática
 en español e inglés, diccionarios extensibles, overrides, galería Qwen, persistencia JSON,
 generación/regeneración individual y por lote, reproductores, normalización, WAV maestro, MP3 y
-ZIP. Quedan fuera LaTeX completo, VoiceDesign, clonación, música, efectos, transcripción,
-diarización, nube, bases de datos, edición de onda, reducción de ruido e IA generadora de guiones.
+ZIP, pista ambiental, loop con crossfade y ducking de voz. Quedan fuera LaTeX completo,
+VoiceDesign, clonación, efectos puntuales, transcripción, diarización, nube, bases de datos,
+edición multipista de onda, reducción de ruido e IA generadora de guiones.
