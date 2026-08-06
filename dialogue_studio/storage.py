@@ -60,7 +60,13 @@ class ProjectStore:
         if directory.exists():
             raise FileExistsError("Ya existe una carpeta para este proyecto")
         directory.mkdir(mode=0o700, parents=False)
-        for relative in ("audio/raw", "audio/normalized", "exports"):
+        for relative in (
+            "audio/raw",
+            "audio/normalized",
+            "audio/human/original",
+            "audio/human/normalized",
+            "exports",
+        ):
             safe_write_path(directory, relative).mkdir(mode=0o700, parents=True)
         return directory
 
@@ -111,3 +117,26 @@ class ProjectStore:
                 )
             )
         return sorted(records, key=lambda item: item.updated_at, reverse=True)
+
+
+def human_recording_partials(project_dir: Path) -> tuple[Path, ...]:
+    """List interrupted managed imports without treating them as active audio."""
+
+    candidates: list[Path] = []
+    for relative in ("audio/human/original", "audio/human/normalized"):
+        directory = safe_write_path(project_dir, relative)
+        if not directory.is_dir() or directory.is_symlink():
+            continue
+        for candidate in directory.glob("*.partial"):
+            if candidate.is_file() and not candidate.is_symlink():
+                candidates.append(candidate)
+    return tuple(sorted(candidates))
+
+
+def cleanup_human_recording_partials(project_dir: Path) -> int:
+    """Delete only interrupted human-import artifacts from managed directories."""
+
+    partials = human_recording_partials(project_dir)
+    for candidate in partials:
+        candidate.unlink(missing_ok=True)
+    return len(partials)

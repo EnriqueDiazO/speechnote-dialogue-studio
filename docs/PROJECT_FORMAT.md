@@ -1,6 +1,6 @@
 # Formato de proyecto
 
-SpeechNote Dialogue Studio usa `schema_version: 1`. El archivo `project.json` está serializado en
+SpeechNote Dialogue Studio usa `schema_version: 2`. El archivo `project.json` está serializado en
 UTF-8, con claves ordenadas e indentación de dos espacios. Un lector debe rechazar versiones
 futuras que no entienda y puede ignorar campos opcionales conocidos ausentes.
 
@@ -33,6 +33,10 @@ Un proyecto antiguo sin `tts` se interpreta en memoria como `provider: speechnot
 `model_id` como voz. Abrirlo no reescribe el archivo; los campos nuevos aparecen sólo cuando el
 usuario guarda explícitamente.
 
+Los proyectos con `schema_version: 1` se migran en memoria al abrirlos. El origen de audio de cada
+intervención se deriva de su proveedor TTS efectivo y el archivo original no se reescribe hasta
+que el usuario guarda explícitamente.
+
 Cada intervención contiene `utterance_id`, `order`, `speaker_id`, `text` y su alias portable
 `written_text`,
 `audio_relative_path`, `duration_seconds`, `sha256`, `status`, `error_message`, `created_at` y
@@ -43,6 +47,12 @@ También puede contener `use_pronunciation_engine`, `manual_spoken_text_override
 aplicadas y warnings. La huella SHA-256 identifica texto escrito, texto hablado, perfil, reglas,
 override, personaje, proveedor, modelo, voz, idioma, instrucción y opciones efectivas. Los estados
 válidos son `draft`, `generating`, `ready`, `error` y `stale`.
+
+Desde la versión 2, `audio_source_kind` distingue `speechnote`, `qwen` y `human_recording`. Una
+intervención puede conservar `human_recording` con nombre visible, rutas relativas del original y
+del WAV normalizado, tipos y parámetros de audio, tamaños, hashes, duración y fecha de importación.
+Las rutas humanas se limitan a `audio/human/original/` y `audio/human/normalized/`; nunca pueden
+ser absolutas, atravesar directorios ni terminar en `.partial`.
 
 `generating` se admite al leer proyectos antiguos, pero representa exclusivamente un instante de
 ejecución. Al guardar, se serializa como `stale` recuperable; identificadores como `busy`,

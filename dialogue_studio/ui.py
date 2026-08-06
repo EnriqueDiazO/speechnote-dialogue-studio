@@ -87,7 +87,12 @@ from .speechnote import (
     open_speechnote,
     synthesize_text,
 )
-from .storage import ProjectStore, atomic_write_text
+from .storage import (
+    ProjectStore,
+    atomic_write_text,
+    cleanup_human_recording_partials,
+    human_recording_partials,
+)
 from .synthesis import (
     GLOBAL_SYNTHESIS_COORDINATOR,
     SynthesisBusyError,
@@ -924,6 +929,23 @@ def _render_recovery(
         return
     directory = Path(current)
     report = inspect_interrupted_synthesis(project, directory)
+    partials = human_recording_partials(directory)
+    if not report.items and not partials:
+        return
+    if partials:
+        st.warning(
+            f"Se detectaron {len(partials)} archivos parciales de importación humana. "
+            "No se usarán como audio final."
+        )
+        if st.button(
+            "Limpiar importaciones humanas parciales",
+            disabled=capabilities.has_active_synthesis,
+        ):
+            removed = cleanup_human_recording_partials(directory)
+            st.session_state.recovery_notice = (
+                f"Importaciones parciales eliminadas de forma segura: {removed}."
+            )
+            st.rerun()
     if not report.items:
         return
     st.warning(

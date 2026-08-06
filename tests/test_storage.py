@@ -5,9 +5,15 @@ from pathlib import Path
 
 import pytest
 
-from dialogue_studio.models import DialogueProject
+from dialogue_studio.human_recordings import import_human_recording
+from dialogue_studio.models import SCHEMA_VERSION, DialogueProject, SpeakerTTSConfig
 from dialogue_studio.paths import AppPaths, safe_write_path, slugify
-from dialogue_studio.storage import ProjectStore, deterministic_json
+from dialogue_studio.storage import (
+    ProjectStore,
+    cleanup_human_recording_partials,
+    deterministic_json,
+    human_recording_partials,
+)
 
 
 def test_slug_is_safe_and_unicode_friendly() -> None:
@@ -106,3 +112,77 @@ def test_provider_settings_persist_without_transient_backend_state(tmp_path: Pat
         forbidden not in payload
         for forbidden in ("active_request", '"busy"', '"pid"', '"lock"', '"loading"')
     )
+
+
+def test_schema_one_project_migrates_in_memory_with_effective_audio_source(
+    tmp_path: Path,
+) -> None:
+    store = ProjectStore(AppPaths(tmp_path / "Music"))
+    project = DialogueProject.new()
+    project.speakers[0].tts = SpeakerTTSConfig(
+        provider="qwen",
+        voice_id="serena",
+        language="spanish",
+    )
+    data = project.to_dict()
+    data["schema_version"] = 1
+    for utterance in data["utterances"]:
+        utterance.pop("audio_source_kind", None)
+        utterance.pop("human_recording", None)
+    directory = store.create_directory(project)
+    project_file = directory / "project.json"
+    original = deterministic_json(data)
+    project_file.write_text(original, encoding="utf-8")
+
+    loaded = store.load(directory)
+
+    assert loaded.schema_version == SCHEMA_VERSION == 2
+    assert loaded.utterances[0].audio_source_kind == "qwen"
+    assert project_file.read_text(encoding="utf-8") == original
+
+
+def test_human_recording_persists_and_reopens_with_managed_files(
+    make_wav, tmp_path: Path
+) -> None:
+    store = ProjectStore(AppPaths(tmp_path / "Music"))
+    project = DialogueProject.new()
+    directory = store.save(project)
+    source = make_wav(tmp_path / "source.wav", rate=24_000, channels=2)
+    recording = import_human_recording(
+        project,
+        directory,
+        project.utterances[0].utterance_id,
+        source,
+        source.name,
+    )
+    store.save(project, directory)
+
+    loaded = store.load(directory)
+    loaded_recording = loaded.utterances[0].human_recording
+
+    assert loaded_recording == recording
+    assert (directory / loaded_recording.original_relative_path).is_file()
+    assert (directory / loaded_recording.normalized_relative_path).is_file()
+    assert str(tmp_path) not in (directory / "project.json").read_text(encoding="utf-8")
+
+
+def test_interrupted_human_partials_are_never_loaded_and_can_be_cleaned(
+    tmp_path: Path,
+) -> None:
+    store = ProjectStore(AppPaths(tmp_path / "Music"))
+    project = DialogueProject.new()
+    directory = store.save(project)
+    original_partial = directory / "audio/human/original/orphan.wav.partial"
+    normalized_partial = directory / "audio/human/normalized/orphan.wav.partial"
+    original_partial.write_bytes(b"partial")
+    normalized_partial.write_bytes(b"partial")
+
+    loaded = store.load(directory)
+
+    assert loaded.utterances[0].human_recording is None
+    assert human_recording_partials(directory) == (
+        normalized_partial,
+        original_partial,
+    )
+    assert cleanup_human_recording_partials(directory) == 2
+    assert human_recording_partials(directory) == ()

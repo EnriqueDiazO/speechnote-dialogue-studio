@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 from .pronunciation import PronunciationProfile, PronunciationRule
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 UTTERANCE_STATES = {"draft", "generating", "ready", "error", "stale"}
 RECOVERABLE_SYNTHESIS_MESSAGE = (
     "La síntesis anterior no terminó. Puedes editar o regenerar esta intervención."
@@ -211,6 +211,11 @@ class HumanRecording:
             PurePosixPath("audio/human/normalized")
         ):
             raise ValueError("La grabación normalizada debe estar en audio/human/normalized")
+        is_partial = self.original_relative_path.endswith(
+            ".partial"
+        ) or self.normalized_relative_path.endswith(".partial")
+        if is_partial:
+            raise ValueError("Una grabación activa no puede referenciar archivos .partial")
         if not self.media_type.startswith("audio/"):
             raise ValueError("El tipo de medio de la grabación debe ser audio")
         _validate_sha256(self.original_sha256, "original_sha256")
@@ -458,7 +463,7 @@ class DialogueProject:
         speakers = [SpeakerProfile.from_dict(item) for item in data.get("speakers", [])]
         utterances = [Utterance.from_dict(item) for item in data.get("utterances", [])]
         project = cls(
-            schema_version=version,
+            schema_version=SCHEMA_VERSION,
             project_id=data["project_id"],
             title=data.get("title", "Diálogo sin título"),
             description=data.get("description", ""),
@@ -478,6 +483,9 @@ class DialogueProject:
                 if isinstance(item, dict)
             ],
         )
+        if version < 2:
+            for utterance in project.utterances:
+                utterance.audio_source_kind = effective_tts_config(project, utterance).provider
         project.validate()
         return project
 
