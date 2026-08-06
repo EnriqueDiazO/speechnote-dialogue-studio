@@ -6,6 +6,7 @@ import pytest
 
 from dialogue_studio.models import (
     DialogueProject,
+    HumanRecording,
     SpeakerTTSConfig,
     UtteranceTTSOverride,
     effective_tts_config,
@@ -74,6 +75,59 @@ def test_non_portable_audio_paths_are_rejected(path: str) -> None:
     project.utterances[0].audio_relative_path = path
     with pytest.raises(ValueError, match="relativas"):
         project.validate()
+
+
+def _human_recording(**changes) -> HumanRecording:
+    values = {
+        "original_filename": "toma.m4a",
+        "original_relative_path": "audio/human/original/11111111-1111-4111-8111-111111111111.m4a",
+        "normalized_relative_path": (
+            "audio/human/normalized/11111111-1111-4111-8111-111111111111.wav"
+        ),
+        "media_type": "audio/mp4",
+        "original_sha256": "a" * 64,
+        "normalized_sha256": "b" * 64,
+        "duration_seconds": 12.4,
+        "original_sample_rate": 44_100,
+        "original_channels": 2,
+        "normalized_sample_rate": 48_000,
+        "normalized_channels": 1,
+        "imported_at": "2026-08-06T15:00:00+00:00",
+        "original_size_bytes": 1234,
+        "original_codec": "aac",
+        "written_text_sha256": "c" * 64,
+    }
+    return HumanRecording(**{**values, **changes})
+
+
+def test_human_recording_is_a_neutral_validated_audio_source() -> None:
+    project = DialogueProject.new()
+    utterance = project.utterances[0]
+    recording = _human_recording()
+    utterance.audio_source_kind = "human_recording"
+    utterance.human_recording = recording
+    utterance.audio_relative_path = recording.normalized_relative_path
+    utterance.status = "ready"
+
+    project.validate()
+    loaded = DialogueProject.from_dict(project.to_dict())
+
+    assert loaded.utterances[0].audio_source_kind == "human_recording"
+    assert loaded.utterances[0].human_recording == recording
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("original_relative_path", "/home/user/toma.wav"),
+        ("original_relative_path", "audio/human/original/../../toma.wav"),
+        ("normalized_relative_path", "audio/normalized/toma.wav"),
+        ("original_filename", "../toma.wav"),
+    ),
+)
+def test_human_recording_rejects_nonportable_paths(field: str, value: str) -> None:
+    with pytest.raises(ValueError):
+        _human_recording(**{field: value}).validate()
 
 
 def test_text_speaker_and_voice_changes_mark_ready_audio_stale() -> None:

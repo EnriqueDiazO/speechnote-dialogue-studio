@@ -17,6 +17,8 @@ RECOVERABLE_SYNTHESIS_MESSAGE = (
 )
 TTSProvider = Literal["speechnote", "qwen"]
 TTS_PROVIDERS = {"speechnote", "qwen"}
+AudioSourceKind = Literal["speechnote", "qwen", "human_recording"]
+AUDIO_SOURCE_KINDS = {"speechnote", "qwen", "human_recording"}
 
 
 @dataclass
@@ -143,6 +145,89 @@ def validate_relative_path(value: str | None) -> None:
         raise ValueError("Las rutas de audio deben ser relativas y portables")
 
 
+def _validate_sha256(value: str, label: str) -> None:
+    if len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
+        raise ValueError(f"{label} debe ser un SHA-256 hexadecimal")
+
+
+@dataclass(frozen=True)
+class HumanRecording:
+    """Durable, portable metadata for one externally recorded audio file."""
+
+    original_filename: str
+    original_relative_path: str
+    normalized_relative_path: str
+    media_type: str
+    original_sha256: str
+    normalized_sha256: str
+    duration_seconds: float
+    original_sample_rate: int
+    original_channels: int
+    normalized_sample_rate: int
+    normalized_channels: int
+    imported_at: str
+    original_size_bytes: int
+    original_codec: str
+    written_text_sha256: str
+
+    @classmethod
+    def from_dict(cls, data: object) -> HumanRecording | None:
+        if not isinstance(data, dict):
+            return None
+        return cls(
+            original_filename=str(data.get("original_filename", "")),
+            original_relative_path=str(data.get("original_relative_path", "")),
+            normalized_relative_path=str(data.get("normalized_relative_path", "")),
+            media_type=str(data.get("media_type", "application/octet-stream")),
+            original_sha256=str(data.get("original_sha256", "")),
+            normalized_sha256=str(data.get("normalized_sha256", "")),
+            duration_seconds=float(data.get("duration_seconds", 0)),
+            original_sample_rate=int(data.get("original_sample_rate", 0)),
+            original_channels=int(data.get("original_channels", 0)),
+            normalized_sample_rate=int(data.get("normalized_sample_rate", 0)),
+            normalized_channels=int(data.get("normalized_channels", 0)),
+            imported_at=str(data.get("imported_at", "")),
+            original_size_bytes=int(data.get("original_size_bytes", 0)),
+            original_codec=str(data.get("original_codec", "")),
+            written_text_sha256=str(data.get("written_text_sha256", "")),
+        )
+
+    def validate(self) -> None:
+        if (
+            not self.original_filename
+            or self.original_filename in {".", ".."}
+            or "/" in self.original_filename
+            or "\\" in self.original_filename
+            or "\x00" in self.original_filename
+        ):
+            raise ValueError("El nombre original de la grabación no es válido")
+        validate_relative_path(self.original_relative_path)
+        validate_relative_path(self.normalized_relative_path)
+        if not PurePosixPath(self.original_relative_path).is_relative_to(
+            PurePosixPath("audio/human/original")
+        ):
+            raise ValueError("La grabación original debe estar en audio/human/original")
+        if not PurePosixPath(self.normalized_relative_path).is_relative_to(
+            PurePosixPath("audio/human/normalized")
+        ):
+            raise ValueError("La grabación normalizada debe estar en audio/human/normalized")
+        if not self.media_type.startswith("audio/"):
+            raise ValueError("El tipo de medio de la grabación debe ser audio")
+        _validate_sha256(self.original_sha256, "original_sha256")
+        _validate_sha256(self.normalized_sha256, "normalized_sha256")
+        _validate_sha256(self.written_text_sha256, "written_text_sha256")
+        if self.duration_seconds <= 0:
+            raise ValueError("La grabación humana necesita una duración positiva")
+        if self.original_sample_rate <= 0 or self.original_channels <= 0:
+            raise ValueError("El formato original de la grabación no es válido")
+        if self.normalized_sample_rate != 48_000 or self.normalized_channels != 1:
+            raise ValueError("La grabación normalizada debe ser mono a 48000 Hz")
+        if self.original_size_bytes <= 0:
+            raise ValueError("La grabación humana no puede estar vacía")
+        if not self.original_codec or not self.imported_at:
+            raise ValueError("Los metadatos de la grabación están incompletos")
+
+
 @dataclass
 class SpeakerProfile:
     speaker_id: str
@@ -230,6 +315,8 @@ class Utterance:
     pronunciation_engine_version: str | None = None
     applied_pronunciation_rule_ids: list[str] = field(default_factory=list)
     pronunciation_warnings: list[dict[str, Any]] = field(default_factory=list)
+    audio_source_kind: AudioSourceKind = "speechnote"
+    human_recording: HumanRecording | None = None
 
     @classmethod
     def create(cls, order: int, speaker_id: str, text: str = "") -> Utterance:
@@ -242,6 +329,7 @@ class Utterance:
         if "text" not in values and "written_text" in data:
             values["text"] = str(data["written_text"])
         values["tts_override"] = UtteranceTTSOverride.from_dict(data.get("tts_override"))
+        values["human_recording"] = HumanRecording.from_dict(data.get("human_recording"))
         values["utterance_rules"] = [
             PronunciationRule.from_dict(item, expected_scope="utterance")
             for item in data.get("utterance_rules", [])
@@ -259,6 +347,14 @@ class Utterance:
         if self.duration_seconds is not None and self.duration_seconds < 0:
             raise ValueError("La duración no puede ser negativa")
         validate_relative_path(self.audio_relative_path)
+        if self.audio_source_kind not in AUDIO_SOURCE_KINDS:
+            raise ValueError(f"Origen de audio desconocido: {self.audio_source_kind}")
+        if self.human_recording is not None:
+            self.human_recording.validate()
+            if self.audio_source_kind != "human_recording":
+                raise ValueError("Una grabación humana activa necesita su origen de audio")
+            if self.audio_relative_path != self.human_recording.normalized_relative_path:
+                raise ValueError("El segmento activo no coincide con la grabación normalizada")
         if self.tts_override is not None:
             self.tts_override.validate()
         for rule in self.utterance_rules:
