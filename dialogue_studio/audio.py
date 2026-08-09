@@ -29,6 +29,7 @@ class AudioInfo:
     sample_rate: int
     channels: int
     duration_seconds: float
+    frame_count: int | None = None
 
     @property
     def is_master_format(self) -> bool:
@@ -121,6 +122,7 @@ def probe_wave(path: Path) -> AudioInfo:
                 sample_rate=sample_rate,
                 channels=source.getnchannels(),
                 duration_seconds=frames / sample_rate if sample_rate else 0.0,
+                frame_count=frames,
             )
     except (EOFError, wave.Error) as exc:
         raise AudioError("El archivo no es un WAV válido") from exc
@@ -229,7 +231,13 @@ def concatenate_waves(
         os.replace(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
-    return AudioInfo(MASTER_CODEC, MASTER_SAMPLE_RATE, MASTER_CHANNELS, total_frames / 48_000)
+    return AudioInfo(
+        MASTER_CODEC,
+        MASTER_SAMPLE_RATE,
+        MASTER_CHANNELS,
+        total_frames / MASTER_SAMPLE_RATE,
+        total_frames,
+    )
 
 
 def export_mp3(

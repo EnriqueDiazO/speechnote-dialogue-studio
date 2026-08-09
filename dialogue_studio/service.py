@@ -11,7 +11,14 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .audio import AudioInfo, concatenate_waves, normalize_audio, probe_audio, sha256_file
+from .audio import (
+    AudioInfo,
+    concatenate_waves,
+    normalize_audio,
+    probe_audio,
+    probe_wave,
+    sha256_file,
+)
 from .human_recordings import delete_human_recording
 from .models import (
     RECOVERABLE_SYNTHESIS_MESSAGE,
@@ -42,6 +49,33 @@ from .synthesis import SynthesisBusyError
 class GenerationPaths:
     raw: Path
     normalized: Path
+
+
+@dataclass(frozen=True)
+class DialogueAudioIssue:
+    """One intervention whose selected final audio cannot enter the master timeline."""
+
+    intervention_number: int
+    reason: str
+
+
+@dataclass(frozen=True)
+class ResolvedDialogueAudio:
+    """The exact normalized WAV selected for one intervention in the final dialogue."""
+
+    utterance: Utterance
+    path: Path
+    frame_count: int
+    sample_rate: int
+
+
+class DialogueAudioUnavailableError(ValueError):
+    """Raised when a complete final-audio timeline cannot be resolved."""
+
+    def __init__(self, issues: tuple[DialogueAudioIssue, ...]) -> None:
+        self.issues = issues
+        numbers = ", ".join(str(item.intervention_number) for item in issues)
+        super().__init__(f"Falta audio utilizable en las intervenciones: {numbers}")
 
 
 _UNSET = object()
@@ -600,38 +634,94 @@ def prepare_generation_paths(
     )
 
 
-def build_master(project: DialogueProject, project_dir: Path) -> tuple[Path, AudioInfo]:
+def inspect_dialogue_audio(
+    project: DialogueProject,
+    project_dir: Path | None,
+) -> tuple[tuple[ResolvedDialogueAudio, ...], tuple[DialogueAudioIssue, ...]]:
+    """Resolve the same selected WAVs used by every complete-dialogue export."""
+
     project.validate(require_utterance=True)
-    unavailable_human = [
-        item.order
-        for item in project.utterances
-        if item.audio_source_kind == "human_recording"
-        and (
-            item.status != "ready"
-            or item.human_recording is None
-            or not item.audio_relative_path
-        )
-    ]
-    if unavailable_human:
-        numbers = ", ".join(str(number) for number in unavailable_human)
-        raise ValueError(f"Falta la grabación humana normalizada: intervención {numbers}")
-    unavailable = [item.order for item in project.utterances if item.status != "ready"]
-    if unavailable:
-        numbers = ", ".join(str(number) for number in unavailable)
-        raise ValueError(f"Genera primero las intervenciones pendientes: {numbers}")
-    paths: list[Path] = []
+    resolved: list[ResolvedDialogueAudio] = []
+    issues: list[DialogueAudioIssue] = []
     for utterance in project.utterances:
-        if not utterance.audio_relative_path:
-            raise ValueError(f"La intervención {utterance.order} no tiene audio")
-        path = safe_write_path(project_dir, utterance.audio_relative_path)
+        reason: str | None = None
+        if utterance.status != "ready":
+            reason = (
+                "grabación humana normalizada no disponible"
+                if utterance.audio_source_kind == "human_recording"
+                else "audio pendiente o desactualizado"
+            )
+        elif utterance.audio_source_kind == "human_recording" and (
+            utterance.human_recording is None
+            or utterance.audio_relative_path
+            != utterance.human_recording.normalized_relative_path
+        ):
+            reason = "grabación humana normalizada no disponible"
+        elif not utterance.audio_relative_path:
+            reason = "no tiene audio seleccionado"
+        elif project_dir is None:
+            reason = "el proyecto aún no está guardado"
+
+        if reason is not None:
+            issues.append(DialogueAudioIssue(utterance.order, reason))
+            continue
+
+        assert project_dir is not None
+        assert utterance.audio_relative_path is not None
+        try:
+            path = safe_write_path(project_dir, utterance.audio_relative_path)
+        except ValueError:
+            issues.append(
+                DialogueAudioIssue(utterance.order, "la ruta del audio seleccionado no es segura")
+            )
+            continue
         if not path.is_file():
-            if utterance.audio_source_kind == "human_recording":
-                raise ValueError(
-                    "Falta la grabación humana normalizada de la intervención "
-                    f"{utterance.order}"
+            reason = (
+                "falta la grabación humana normalizada"
+                if utterance.audio_source_kind == "human_recording"
+                else "falta el archivo de audio seleccionado"
+            )
+            issues.append(DialogueAudioIssue(utterance.order, reason))
+            continue
+        try:
+            info = probe_wave(path)
+        except (OSError, RuntimeError, ValueError):
+            issues.append(DialogueAudioIssue(utterance.order, "el audio seleccionado no es válido"))
+            continue
+        if not info.is_master_format or not info.frame_count or info.frame_count <= 0:
+            issues.append(
+                DialogueAudioIssue(
+                    utterance.order,
+                    "el audio seleccionado no es un WAV maestro válido",
                 )
-            raise ValueError(f"Ruta de audio no segura en la intervención {utterance.order}")
-        paths.append(path)
+            )
+            continue
+        resolved.append(
+            ResolvedDialogueAudio(
+                utterance=utterance,
+                path=path,
+                frame_count=info.frame_count,
+                sample_rate=info.sample_rate,
+            )
+        )
+    return tuple(resolved), tuple(issues)
+
+
+def resolve_dialogue_audio(
+    project: DialogueProject,
+    project_dir: Path | None,
+) -> tuple[ResolvedDialogueAudio, ...]:
+    """Require and return the selected audio for the complete dialogue in project order."""
+
+    resolved, issues = inspect_dialogue_audio(project, project_dir)
+    if issues:
+        raise DialogueAudioUnavailableError(issues)
+    return resolved
+
+
+def build_master(project: DialogueProject, project_dir: Path) -> tuple[Path, AudioInfo]:
+    segments = resolve_dialogue_audio(project, project_dir)
+    paths = [segment.path for segment in segments]
     token = uuid4().hex[:10]
     destination = safe_write_path(project_dir, f"exports/dialogue-{token}.wav")
     return destination, concatenate_waves(paths, destination, project.pause_ms)

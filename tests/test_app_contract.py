@@ -140,6 +140,8 @@ def test_editing_remains_available_when_speechnote_is_unavailable(
     assert not _keyed(app.selectbox, f"utterance-speaker-{utterance.utterance_id}").disabled
     assert _keyed(app.button, f"generate-{utterance.utterance_id}").disabled
     assert not _button(app, "Exportar proyecto ZIP").disabled
+    assert _keyed(app.download_button, "export-srt-subtitles").disabled
+    assert any("Falta audio en" in item.value for item in app.warning)
 
     utterance.audio_relative_path = "audio/normalized/previous.wav"
     utterance.status = "ready"
@@ -407,6 +409,9 @@ def test_ready_audio_plays_then_text_edit_marks_it_stale(
 
     assert any(expander.label == "Escuchar" for expander in app.expander)
     assert not _button(app, "Construir diálogo").disabled
+    srt_download = _keyed(app.download_button, "export-srt-subtitles")
+    assert not srt_download.disabled
+    assert srt_download.label == "📄 Exportar subtítulos SRT"
     assert not _keyed(app.button, f"generate-{utterance.utterance_id}").disabled
     _keyed(app.text_area, f"utterance-text-{utterance.utterance_id}").set_value(
         "Audio ahora desactualizado"
@@ -415,6 +420,7 @@ def test_ready_audio_plays_then_text_edit_marks_it_stale(
     assert not _keyed(app.text_area, f"utterance-text-{utterance.utterance_id}").disabled
     assert not any(expander.label == "Escuchar" for expander in app.expander)
     assert _button(app, "Construir diálogo").disabled
+    assert _keyed(app.download_button, "export-srt-subtitles").disabled
     regenerate = _keyed(app.button, f"generate-{utterance.utterance_id}")
     assert regenerate.label == "Regenerar"
     assert not regenerate.disabled

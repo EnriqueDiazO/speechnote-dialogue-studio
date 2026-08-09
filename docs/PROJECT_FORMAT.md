@@ -78,6 +78,19 @@ intervenciones.
 La aplicación conserva tomas anteriores al regenerar y calcula SHA-256 de cada segmento y de los
 exports. El MP3 opcional usa `libmp3lame`, 192 kbps, 48000 Hz y mono.
 
+## Subtítulos SRT
+
+La exportación SRT produce un cue por intervención, en el orden del proyecto. Cada cue incluye el
+índice SubRip, `[Intervención N]`, el nombre del hablante y el texto escrito. Los timestamps se
+calculan con los frames del WAV final seleccionado para cada intervención y con `pause_ms`, igual
+que el diálogo maestro. Por ello una grabación humana activa gobierna la duración en lugar de una
+toma TTS conservada.
+
+Si falta cualquier WAV activo, está desactualizado o no tiene el formato maestro, la aplicación
+enumera las intervenciones afectadas y deshabilita la descarga. Nunca estima tiempos a partir del
+texto. El esquema actual no contiene un nombre o título específico por intervención, por lo que no
+se inventa ninguno en el cue.
+
 Un proyecto antiguo que contenga `generating`, o el mensaje histórico de concurrencia, puede
 recuperarse sin cambiar el esquema. Los WAV válidos se verifican por identificador de intervención,
 cabecera RIFF/WAVE, ffprobe, duración positiva y SHA-256. Los archivos inválidos se preservan con

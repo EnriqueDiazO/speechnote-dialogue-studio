@@ -78,7 +78,9 @@ modelo al validar el runtime.
    conversión individual con FFmpeg y muestra su descarga sin volver a sintetizar.
 7. Cuando todas estén listas, pulsa **Construir diálogo**. El master usa PCM de 16 bits,
    48 kHz, mono, y la pausa configurada entre intervenciones.
-8. Escucha el resultado, descarga WAV, crea el MP3 opcional o exporta el proyecto ZIP portable.
+8. Escucha el resultado, descarga WAV, crea el MP3 opcional, exporta subtítulos SRT o genera el
+   proyecto ZIP portable. Cada cue SRT conserva número de intervención, hablante y texto escrito;
+   sus tiempos usan los frames del audio final seleccionado y las mismas pausas del WAV maestro.
 9. Guarda para reabrir el proyecto desde la barra lateral.
 
 No cierres Speech Note mientras una voz Piper está trabajando. Las síntesis se ejecutan de forma

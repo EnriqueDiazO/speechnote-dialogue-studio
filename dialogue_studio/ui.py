@@ -87,6 +87,7 @@ from .speechnote import (
     open_speechnote,
     synthesize_text,
 )
+from .srt_export import SRTExportUnavailableError, build_srt, srt_export_filename
 from .storage import (
     ProjectStore,
     atomic_write_text,
@@ -2538,6 +2539,29 @@ def _render_global_actions(
                 mime="application/zip",
                 type="primary",
             )
+
+    srt_content = ""
+    srt_error: str | None = None
+    try:
+        srt_content = build_srt(project, project_dir)
+    except SRTExportUnavailableError as exc:
+        srt_error = str(exc)
+    except (OSError, RuntimeError, ValueError) as exc:
+        srt_error = f"No se pudo preparar el SRT: {exc}"
+    if srt_error:
+        st.warning(srt_error)
+    elif capabilities.has_active_synthesis:
+        st.caption("La exportación SRT estará disponible al terminar la síntesis activa.")
+    st.download_button(
+        "📄 Exportar subtítulos SRT",
+        data=srt_content.encode("utf-8"),
+        file_name=srt_export_filename(project.title),
+        mime="application/x-subrip",
+        key="export-srt-subtitles",
+        disabled=bool(srt_error) or capabilities.has_active_synthesis,
+        on_click="ignore",
+        use_container_width=True,
+    )
 
 
 def main() -> None:
