@@ -71,6 +71,8 @@ modelo al validar el runtime.
 4. Elige el origen del audio por intervención: Speech Note, Qwen o **Grabación humana**. Las
    fuentes TTS admiten overrides de voz y pronunciación; la grabación conserva el texto sólo como
    guion o transcripción de referencia.
+   Usa **Insertar al inicio** o **Insertar después** para crear intervenciones en cualquier posición;
+   **Añadir intervención** conserva el flujo de agregar al final.
 5. Pulsa **Generar** en una tarjeta o **Generar pendientes**. Speech Note y Qwen reciben el mismo
    texto hablado efectivo. Editar el texto, el perfil, una regla aplicable, el hablante o su
    voz marca el audio como desactualizado, pero conserva la toma anterior.

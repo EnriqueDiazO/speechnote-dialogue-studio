@@ -67,6 +67,8 @@ from .service import (
     delete_utterance,
     duplicate_utterance,
     generate_utterance,
+    insert_utterance,
+    insert_utterance_after,
     move_utterance,
     prepare_generation_paths,
     project_metrics,
@@ -2224,6 +2226,15 @@ def _render_utterances(
 ) -> None:
     st.markdown("## Intervenciones")
     st.caption("La síntesis sólo comienza al pulsar un botón de generación.")
+    if st.button(
+        "＋ Insertar al inicio",
+        key="insert-utterance-at-start",
+        disabled=not capabilities.can_edit_project,
+        help="Crea una intervención nueva antes de la primera.",
+    ):
+        insert_utterance(project, 0)
+        _reset_artifacts()
+        st.rerun()
     speaker_ids = [speaker.speaker_id for speaker in project.speakers]
     speaker_names = {speaker.speaker_id: speaker.name for speaker in project.speakers}
     directory = Path(st.session_state.project_dir) if st.session_state.project_dir else None
@@ -2373,6 +2384,15 @@ def _render_utterances(
                     utterance.utterance_id,
                     project_dir=directory,
                 )
+                _reset_artifacts()
+                st.rerun()
+            if st.button(
+                "＋ Insertar después",
+                key=f"insert-after-{utterance.utterance_id}",
+                disabled=not utterance_capabilities.can_edit,
+                help="Crea una intervención nueva inmediatamente después de ésta.",
+            ):
+                insert_utterance_after(project, utterance.utterance_id)
                 _reset_artifacts()
                 st.rerun()
     if st.button("＋ Añadir intervención", disabled=not capabilities.can_edit_project):

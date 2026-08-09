@@ -396,16 +396,64 @@ def remove_speaker(
     project.touch()
 
 
-def add_utterance(
-    project: DialogueProject, speaker_id: str | None = None, text: str = ""
+def _create_default_utterance(
+    project: DialogueProject,
+    order: int,
+    speaker_id: str | None = None,
+    text: str = "",
 ) -> Utterance:
     selected = speaker_id or project.speakers[0].speaker_id
     project.speaker(selected)
-    utterance = Utterance.create(len(project.utterances) + 1, selected, text)
+    utterance = Utterance.create(order, selected, text)
     utterance.audio_source_kind = project.speaker(selected).tts_config.provider
-    project.utterances.append(utterance)
-    project.touch()
     return utterance
+
+
+def insert_utterance(
+    project: DialogueProject,
+    position: int,
+    speaker_id: str | None = None,
+    text: str = "",
+) -> Utterance:
+    """Insert a default utterance at a zero-based position without recreating its neighbors."""
+
+    if isinstance(position, bool) or not isinstance(position, int):
+        raise TypeError("La posición de inserción debe ser un entero")
+    if position < 0 or position > len(project.utterances):
+        raise ValueError("La posición de inserción está fuera del diálogo")
+    utterance = _create_default_utterance(project, position + 1, speaker_id, text)
+    project.utterances.insert(position, utterance)
+    project.normalize_order()
+    return utterance
+
+
+def insert_utterance_after(
+    project: DialogueProject,
+    utterance_id: str,
+    speaker_id: str | None = None,
+    text: str = "",
+) -> Utterance:
+    """Insert a default utterance immediately after a stable utterance identity."""
+
+    index = next(
+        (
+            index
+            for index, utterance in enumerate(project.utterances)
+            if utterance.utterance_id == utterance_id
+        ),
+        None,
+    )
+    if index is None:
+        raise ValueError("No se encontró la intervención de referencia")
+    return insert_utterance(project, index + 1, speaker_id, text)
+
+
+def add_utterance(
+    project: DialogueProject, speaker_id: str | None = None, text: str = ""
+) -> Utterance:
+    """Append a default utterance to preserve the linear-authoring workflow."""
+
+    return insert_utterance(project, len(project.utterances), speaker_id, text)
 
 
 def move_utterance(project: DialogueProject, utterance_id: str, offset: int) -> None:

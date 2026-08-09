@@ -532,6 +532,54 @@ def test_move_boundaries_and_order_survive_rerun(monkeypatch, tmp_path: Path) ->
     assert [item.order for item in app.session_state.project.utterances] == [1, 2, 3]
 
 
+def test_insert_controls_preserve_uuid_scoped_widget_state_and_append(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        ui.AppPaths,
+        "discover",
+        classmethod(lambda cls: AppPaths(tmp_path / "Music")),
+    )
+    monkeypatch.setattr(ui, "system_diagnostics", lambda: _diagnostics(tts_available=False))
+    app = AppTest.from_file("app.py", default_timeout=30).run()
+    _button(app, "Ejemplo").click().run()
+    original = list(app.session_state.project.utterances)
+    first, middle, last = original
+    first_text_key = f"utterance-text-{first.utterance_id}"
+    _keyed(app.text_area, first_text_key).set_value("Cambio no guardado en A").run()
+
+    start = _keyed(app.button, "insert-utterance-at-start")
+    assert start.label == "＋ Insertar al inicio"
+    for utterance in original:
+        control = _keyed(app.button, f"insert-after-{utterance.utterance_id}")
+        assert control.label == "＋ Insertar después"
+
+    _keyed(app.button, f"insert-after-{middle.utterance_id}").click().run()
+    after_middle = list(app.session_state.project.utterances)
+    inserted = after_middle[2]
+    assert [utterance.utterance_id for utterance in after_middle] == [
+        first.utterance_id,
+        middle.utterance_id,
+        inserted.utterance_id,
+        last.utterance_id,
+    ]
+    assert inserted.utterance_id not in {item.utterance_id for item in original}
+    assert app.session_state.project.utterances[0].text == "Cambio no guardado en A"
+    assert _keyed(app.text_area, first_text_key).value == "Cambio no guardado en A"
+    assert _keyed(app.text_area, f"utterance-text-{middle.utterance_id}").value == middle.text
+    assert _keyed(app.text_area, f"utterance-text-{last.utterance_id}").value == last.text
+
+    _keyed(app.button, "insert-utterance-at-start").click().run()
+    at_start = list(app.session_state.project.utterances)
+    assert at_start[1].utterance_id == first.utterance_id
+    assert at_start[3].utterance_id == inserted.utterance_id
+
+    _button(app, "＋ Añadir intervención").click().run()
+    appended = app.session_state.project.utterances[-1]
+    assert appended.order == len(app.session_state.project.utterances)
+    assert appended.utterance_id not in {item.utterance_id for item in at_start}
+
+
 def test_save_and_reopen_preserves_added_utterances(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(
         ui.AppPaths,
