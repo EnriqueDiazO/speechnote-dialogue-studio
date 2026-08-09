@@ -8,7 +8,8 @@ futuras que no entienda y puede ignorar campos opcionales conocidos ausentes.
 
 El objeto raíz contiene:
 
-- `project_id`: UUID estable; el slug de carpeta es sólo descriptivo.
+- `project_id`: UUID estable; el slug de carpeta es sólo descriptivo. Al guardar explícitamente,
+  la carpeta se sincroniza como `<slug-del-título>-<id-corto>` sin cambiar el UUID.
 - `title`, `description`, `language` (`es-MX` por defecto).
 - `pause_ms`: entero de 0 a 5000; por defecto 650.
 - `speakers`: uno o más perfiles.

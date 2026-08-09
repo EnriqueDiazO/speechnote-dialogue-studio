@@ -606,6 +606,78 @@ def test_save_and_reopen_preserves_added_utterances(monkeypatch, tmp_path: Path)
     ]
 
 
+def test_title_directory_sync_happens_only_on_save_and_updates_active_paths(
+    monkeypatch, make_wav, tmp_path: Path
+) -> None:
+    paths = AppPaths(tmp_path / "Música")
+    monkeypatch.setattr(ui.AppPaths, "discover", classmethod(lambda cls: paths))
+    monkeypatch.setattr(ui, "system_diagnostics", lambda: _diagnostics(tts_available=False))
+    app = AppTest.from_file("app.py", default_timeout=30).run()
+    project = app.session_state.project
+    project_id = project.project_id
+    _button(app, "Guardar proyecto").click().run()
+    old_directory = Path(app.session_state.project_dir)
+    assert old_directory.name == f"dialogo-sin-titulo-{project_id[:8]}"
+
+    utterance = app.session_state.project.utterances[0]
+    relative_audio = f"audio/normalized/{utterance.utterance_id}.wav"
+    make_wav(old_directory / relative_audio)
+    utterance.audio_relative_path = relative_audio
+    utterance.duration_seconds = 0.1
+    utterance.status = "ready"
+    master = make_wav(old_directory / "exports/existing-master.wav")
+    mp3 = old_directory / "exports/existing-master.mp3"
+    archive = old_directory / "exports/existing-project.zip"
+    mp3.write_bytes(b"ID3")
+    archive.write_bytes(b"PK")
+    app.session_state.master_wav = str(master)
+    app.session_state.master_mp3 = str(mp3)
+    app.session_state.project_zip = str(archive)
+    app.run()
+    assert not app.exception
+
+    title_key = f"title-{project_id}"
+    _keyed(app.text_input, title_key).set_value("Prueba de cambio de nombre").run()
+    canonical = paths.new_project_dir("Prueba de cambio de nombre", project_id)
+
+    assert Path(app.session_state.project_dir) == old_directory
+    assert old_directory.is_dir()
+    assert not canonical.exists()
+
+    _button(app, "Guardar proyecto").click().run()
+
+    assert not app.exception
+    assert Path(app.session_state.project_dir) == canonical
+    assert canonical.is_dir()
+    assert not old_directory.exists()
+    for key, relative in (
+        ("master_wav", "exports/existing-master.wav"),
+        ("master_mp3", "exports/existing-master.mp3"),
+        ("project_zip", "exports/existing-project.zip"),
+    ):
+        assert Path(app.session_state[key]) == canonical / relative
+        assert Path(app.session_state[key]).is_file()
+    assert any(expander.label == "Escuchar" for expander in app.expander)
+    assert not _keyed(app.download_button, "export-srt-subtitles").disabled
+
+    inode = canonical.stat().st_ino
+    _button(app, "Guardar proyecto").click().run()
+    assert canonical.stat().st_ino == inode
+    assert not old_directory.exists()
+
+    text_key = f"utterance-text-{utterance.utterance_id}"
+    _keyed(app.text_area, text_key).set_value("Edición posterior al rename").run()
+    _button(app, "Guardar proyecto").click().run()
+    assert Path(app.session_state.project_dir) == canonical
+
+    _button(app, "Nuevo").click().run()
+    assert app.session_state.project.project_id != project_id
+    _button(app, "Abrir seleccionado").click().run()
+    assert app.session_state.project.project_id == project_id
+    assert app.session_state.project.utterances[0].text == "Edición posterior al rename"
+    assert Path(app.session_state.project_dir) == canonical
+
+
 def test_session_state_contains_paths_not_audio_bytes(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(
         ui.AppPaths,

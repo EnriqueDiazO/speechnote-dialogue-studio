@@ -317,10 +317,29 @@ def _reset_artifacts() -> None:
     st.session_state.project_zip = None
 
 
-def _ensure_saved(store: ProjectStore) -> Path:
+def _ensure_saved(
+    store: ProjectStore,
+    *,
+    sync_directory_name: bool = False,
+) -> Path:
     project: DialogueProject = st.session_state.project
     current = st.session_state.project_dir
-    directory = store.save(project, Path(current) if current else None)
+    previous = Path(current) if current else None
+    directory = store.save(
+        project,
+        previous,
+        sync_directory_name=sync_directory_name,
+    )
+    if previous is not None and previous != directory:
+        for key in ("master_wav", "master_mp3", "project_zip"):
+            value = st.session_state.get(key)
+            if not value:
+                continue
+            try:
+                relative = Path(value).relative_to(previous)
+            except ValueError:
+                continue
+            st.session_state[key] = str(directory / relative)
     st.session_state.project_dir = str(directory)
     return directory
 
@@ -554,8 +573,9 @@ def _render_sidebar(
             disabled=not capabilities.can_edit_project,
         ):
             try:
-                _ensure_saved(store)
+                _ensure_saved(store, sync_directory_name=True)
                 st.toast("Proyecto guardado")
+                st.rerun()
             except (OSError, ValueError) as exc:
                 st.error(str(exc))
 
@@ -979,7 +999,7 @@ def _render_recovery(
     ):
         recovered = recover_interrupted_synthesis(project, directory)
         if recovered.changed:
-            store.save(project, directory)
+            store.save(project, directory, sync_directory_name=False)
             st.session_state.recovery_notice = (
                 f"Recuperación completada: {recovered.recovered_ready} WAV válidos y "
                 f"{recovered.converted_recoverable} pendientes."
@@ -1704,7 +1724,7 @@ def _run_generation(
                     failures += 1
                     st.error(f"Intervención {utterance.order}: {exc}")
                 finally:
-                    store.save(project, directory)
+                    store.save(project, directory, sync_directory_name=False)
                 progress.progress(
                     index / total,
                     text=f"Intervención {index} de {total} completada",
@@ -1762,7 +1782,7 @@ def _run_generation(
                     st.session_state.external_actions_enabled = False
                 st.error(f"Intervención {utterance.order}: {exc}")
             finally:
-                store.save(project, directory)
+                store.save(project, directory, sync_directory_name=False)
             progress.progress(index / total, text=f"Intervención {index} de {total} completada")
         _reset_artifacts()
         if not failures:
@@ -2099,7 +2119,7 @@ def _render_human_recording(
                     uploaded.name,
                     paths.temporary,
                 )
-                store.save(project, directory)
+                store.save(project, directory, sync_directory_name=False)
             _reset_artifacts()
             _request_project_widget_reset()
             st.toast("Grabación humana lista")
@@ -2125,7 +2145,7 @@ def _render_human_recording(
                     directory,
                     utterance.utterance_id,
                 )
-                store.save(project, directory)
+                store.save(project, directory, sync_directory_name=False)
                 _reset_artifacts()
                 _request_project_widget_reset()
                 st.toast("Grabación eliminada")
@@ -2186,7 +2206,7 @@ def _render_utterance_audio_source(
                     selected,
                     delete_preserved_recording=action == "eliminar",
                 )
-                store.save(project, directory)
+                store.save(project, directory, sync_directory_name=False)
                 _reset_artifacts()
                 _request_project_widget_reset()
                 st.rerun()
@@ -2198,7 +2218,7 @@ def _render_utterance_audio_source(
                 utterance.utterance_id,
                 selected,
             )
-            store.save(project, directory)
+            store.save(project, directory, sync_directory_name=False)
             _reset_artifacts()
             _request_project_widget_reset()
             st.rerun()

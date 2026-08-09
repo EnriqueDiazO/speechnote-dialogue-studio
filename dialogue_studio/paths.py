@@ -7,6 +7,7 @@ import subprocess
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import UUID
 
 
 def resolve_music_dir() -> Path:
@@ -25,9 +26,28 @@ def resolve_music_dir() -> Path:
 
 def slugify(value: str) -> str:
     normalized = unicodedata.normalize("NFKD", value)
-    ascii_value = normalized.encode("ascii", "ignore").decode("ascii").lower()
+    separated = "".join(
+        ""
+        if unicodedata.combining(character)
+        else character
+        if character.isalnum()
+        else "-"
+        for character in normalized
+    )
+    ascii_value = separated.encode("ascii", "ignore").decode("ascii").lower()
     slug = re.sub(r"[^a-z0-9]+", "-", ascii_value).strip("-")
-    return slug[:48] or "dialogo"
+    return slug[:48].rstrip("-") or "dialogo"
+
+
+def canonical_project_dir_name(title: str, project_id: str) -> str:
+    """Build a descriptive directory name without using it as project identity."""
+
+    try:
+        stable_id = str(UUID(project_id))[:8]
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise ValueError("El identificador del proyecto no es un UUID válido") from exc
+    canonical_title = title.strip() or "Diálogo sin título"
+    return f"{slugify(canonical_title)}-{stable_id}"
 
 
 def _assert_inside(root: Path, candidate: Path) -> Path:
@@ -95,4 +115,7 @@ class AppPaths:
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     def new_project_dir(self, title: str, project_id: str) -> Path:
-        return safe_write_path(self.projects, f"{slugify(title)}-{project_id[:8]}")
+        return safe_write_path(
+            self.projects,
+            canonical_project_dir_name(title, project_id),
+        )

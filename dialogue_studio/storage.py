@@ -50,6 +50,10 @@ class ProjectRecord:
     updated_at: str
 
 
+class ProjectDirectoryCollisionError(FileExistsError):
+    """A canonical project directory already exists and cannot be overwritten safely."""
+
+
 class ProjectStore:
     def __init__(self, paths: AppPaths):
         self.paths = paths
@@ -70,17 +74,82 @@ class ProjectStore:
             safe_write_path(directory, relative).mkdir(mode=0o700, parents=True)
         return directory
 
+    @staticmethod
+    def _stored_project_id(directory: Path) -> str | None:
+        project_file = directory / "project.json"
+        if not project_file.exists():
+            return None
+        if project_file.is_symlink() or not project_file.is_file():
+            raise ValueError("No se puede verificar la identidad de la carpeta del proyecto")
+        try:
+            data = json.loads(project_file.read_text(encoding="utf-8"))
+            project_id = str(data["project_id"])
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                "No se puede verificar la identidad de la carpeta del proyecto"
+            ) from exc
+        return project_id
+
+    def _controlled_project_directory(self, directory: Path) -> Path:
+        try:
+            relative = directory.relative_to(self.paths.projects)
+        except ValueError as exc:
+            raise ValueError("La carpeta del proyecto está fuera del repositorio local") from exc
+        controlled = safe_write_path(self.paths.projects, relative)
+        if controlled.parent != self.paths.projects.resolve():
+            raise ValueError("La carpeta del proyecto debe estar directamente en projects")
+        return controlled
+
+    def _sync_directory_name(
+        self,
+        project: DialogueProject,
+        directory: Path,
+    ) -> Path:
+        canonical = self.paths.new_project_dir(project.title, project.project_id)
+        current_id = self._stored_project_id(directory) if directory.exists() else None
+        if current_id is not None and current_id != project.project_id:
+            raise ValueError("La carpeta activa pertenece a otro proyecto")
+        if directory == canonical:
+            return directory
+
+        if canonical.exists():
+            canonical_id = self._stored_project_id(canonical)
+            if canonical_id == project.project_id and not directory.exists():
+                return canonical
+            if canonical_id == project.project_id:
+                raise ProjectDirectoryCollisionError(
+                    "Ya existen dos carpetas para el mismo proyecto; no se sobrescribió ninguna"
+                )
+            raise ProjectDirectoryCollisionError(
+                "La carpeta canónica ya existe y pertenece a otro proyecto"
+            )
+        if not directory.is_dir():
+            raise FileNotFoundError("No se encontró la carpeta activa del proyecto")
+        directory.rename(canonical)
+        return canonical
+
     def save(
         self,
         project: DialogueProject,
         directory: Path | None = None,
         *,
         allow_overwrite: bool = True,
+        sync_directory_name: bool = True,
     ) -> Path:
         project.normalize_order()
         project.validate()
-        directory = directory or self.create_directory(project)
-        directory = safe_write_path(self.paths.projects, directory.relative_to(self.paths.projects))
+        if directory is None:
+            directory = self.create_directory(project)
+        else:
+            directory = self._controlled_project_directory(directory)
+            existing_target = safe_write_path(directory, "project.json")
+            if existing_target.exists() and not allow_overwrite:
+                raise FileExistsError("El proyecto ya existe; confirma antes de sobrescribirlo")
+            current_id = self._stored_project_id(directory) if directory.exists() else None
+            if current_id is not None and current_id != project.project_id:
+                raise ValueError("La carpeta activa pertenece a otro proyecto")
+            if sync_directory_name or not directory.exists():
+                directory = self._sync_directory_name(project, directory)
         target = safe_write_path(directory, "project.json")
         if target.exists() and not allow_overwrite:
             raise FileExistsError("El proyecto ya existe; confirma antes de sobrescribirlo")

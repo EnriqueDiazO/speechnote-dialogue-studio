@@ -124,6 +124,8 @@ La raíz se descubre con `xdg-user-dir MUSIC`, no se asume `~/Music`:
 Los JSON sólo contienen rutas relativas. El repositorio ignora audio, ZIP, entornos virtuales y
 carpetas de trabajo. La aplicación no borra proyectos ni tomas anteriores automáticamente; sólo
 reemplaza de forma segura los JSON del proyecto que el usuario ya abrió o creó.
+Al pulsar **Guardar proyecto**, la carpeta adopta el slug del título más el identificador corto
+estable. Cambiar el título no cambia el ID ni renombra la carpeta mientras se está escribiendo.
 
 Consulta [docs/PROJECT_FORMAT.md](docs/PROJECT_FORMAT.md) para el esquema portable y el contenido
 del ZIP, y [docs/PRONUNCIATION_DICTIONARY.md](docs/PRONUNCIATION_DICTIONARY.md) para reglas,
