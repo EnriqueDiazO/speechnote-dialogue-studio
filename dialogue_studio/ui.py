@@ -75,21 +75,10 @@ from .service import (
     remove_speaker,
     update_speaker_name,
     update_speaker_tts,
-    update_speaker_voice,
     update_utterance,
     update_utterance_tts_override,
 )
-from .speechnote import (
-    SpeechNoteAvailabilityStatus,
-    SpeechNoteError,
-    SpeechNoteErrorCode,
-    SpeechNoteSynthesisError,
-    get_active_tts_model,
-    get_availability,
-    list_tts_models,
-    open_speechnote,
-    synthesize_text,
-)
+from .speechnote import SpeechNoteError, open_speechnote
 from .srt_export import SRTExportUnavailableError, build_srt, srt_export_filename
 from .storage import (
     ProjectStore,
@@ -101,6 +90,20 @@ from .synthesis import (
     GLOBAL_SYNTHESIS_COORDINATOR,
     SynthesisBusyError,
     run_with_synthesis_state,
+)
+from .tts import (
+    ProviderCapabilities,
+    ProviderErrorCode,
+    ProviderState,
+    ProviderStatus,
+    ProviderSynthesisError,
+    QwenProvider,
+    SamplingOptions,
+    SynthesisRequest,
+    TTSLanguageInfo,
+    TTSModelInfo,
+    TTSVoiceInfo,
+    create_provider_registry,
 )
 
 COLORS = {
@@ -118,11 +121,7 @@ STATUS_LABELS = {
     "error": "Error",
     "stale": "Desactualizado",
 }
-AUDIO_SOURCE_LABELS = {
-    "speechnote": "Speech Note",
-    "qwen": "Qwen3-TTS",
-    "human_recording": "Grabación humana",
-}
+HUMAN_RECORDING_LABEL = "Grabación humana"
 
 
 @dataclass(frozen=True)
@@ -135,8 +134,27 @@ class ProjectCapabilities:
     can_export_project: bool
     has_active_synthesis: bool
     active_utterance_id: str | None
-    speechnote_available: bool
-    qwen_available: bool
+    provider_availability: dict[str, bool]
+    provider_capabilities: dict[str, ProviderCapabilities]
+
+    def provider_available(self, provider_id: str) -> bool:
+        return self.provider_availability.get(provider_id, False)
+
+    def provider_requires_selection(self, provider_id: str) -> bool:
+        capabilities = self.provider_capabilities.get(provider_id)
+        return bool(
+            capabilities
+            and (capabilities.model_selection or capabilities.voice_selection)
+        )
+
+
+@dataclass(frozen=True)
+class ProviderDiagnostic:
+    status: ProviderStatus
+    capabilities: ProviderCapabilities
+    models: tuple[TTSModelInfo, ...] = ()
+    voices: tuple[TTSVoiceInfo, ...] = ()
+    languages: tuple[TTSLanguageInfo, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -185,15 +203,10 @@ div[data-testid="stVerticalBlockBorderWrapper"] { border-color:#31434A; }
 @st.cache_data(ttl=20, show_spinner=False)
 def system_diagnostics() -> dict[str, object]:
     data: dict[str, object] = {
-        "flatpak": False,
-        "installed": False,
-        "open": False,
         "ffmpeg": has_ffmpeg(),
-        "models": [],
-        "active": None,
-        "error": None,
-        "speechnote_status": SpeechNoteAvailabilityStatus.NOT_INSTALLED.value,
-        "speechnote_version": None,
+        "providers": {},
+        "provider_order": [],
+        "provider_labels": {},
         "qwen": {
             "ok": False,
             "state": "offline",
@@ -215,35 +228,153 @@ def system_diagnostics() -> dict[str, object]:
         "qwen_preflight": None,
         "qwen_diagnostic": None,
     }
-    try:
-        availability = get_availability()
-        data["flatpak"] = availability.flatpak_available
-        data["installed"] = availability.installed
-        data["open"] = availability.running
-        data["speechnote_status"] = availability.status.value
-        data["speechnote_version"] = availability.version
-        data["error"] = availability.message
-        if availability.running:
-            data["models"] = list_tts_models()
-            data["active"] = get_active_tts_model()
-    except (RuntimeError, SpeechNoteError) as exc:
-        data["error"] = str(exc)
-        data["speechnote_status"] = SpeechNoteAvailabilityStatus.COMMAND_FAILED.value
-    try:
-        qwen = QwenClient()
-        data["qwen"] = qwen.health()
-        data["qwen_capabilities"] = qwen.capabilities()
-        data["qwen_preflight"] = qwen.preflight()
-        data["qwen_diagnostic"] = qwen.diagnostic()
-    except (QwenClientError, ValueError) as exc:
-        qwen_status = data["qwen"]
-        if isinstance(qwen_status, dict):
-            qwen_status["last_error"] = str(exc)
+    registry = create_provider_registry(AppPaths.discover().root)
+    providers: dict[str, ProviderDiagnostic] = {}
+    labels: dict[str, str] = {}
+    for provider in registry.list():
+        labels[provider.provider_id] = provider.display_name
         try:
-            data["qwen_preflight"] = QwenBackendManager(AppPaths.discover()).preflight().to_dict()
+            status = provider.get_status()
+            capabilities = provider.get_capabilities(status.active_model_id)
+            models = provider.list_models() if capabilities.model_selection else ()
+            voices = (
+                provider.list_voices(status.active_model_id)
+                if capabilities.voice_selection
+                else ()
+            )
+            languages = (
+                provider.list_languages(status.active_model_id)
+                if capabilities.language_selection
+                else ()
+            )
         except (OSError, RuntimeError, ValueError) as exc:
-            data["qwen_preflight_error"] = str(exc)
+            status = ProviderStatus(
+                provider.provider_id,
+                False,
+                ProviderState.ERROR,
+                message=str(exc),
+            )
+            capabilities = ProviderCapabilities(synthesis=False)
+            models = ()
+            voices = ()
+            languages = ()
+        providers[provider.provider_id] = ProviderDiagnostic(
+            status,
+            capabilities,
+            models,
+            voices,
+            languages,
+        )
+        if isinstance(provider, QwenProvider):
+            data["qwen"] = dict(provider.backend_health)
+            data["qwen_capabilities"] = dict(provider.backend_capabilities)
+            data["qwen_preflight"] = provider.backend_preflight
+            data["qwen_diagnostic"] = provider.get_backend_diagnostic()
+    data["providers"] = providers
+    data["provider_order"] = [provider.provider_id for provider in registry.list()]
+    data["provider_labels"] = labels
     return data
+
+
+def _provider_diagnostics(
+    diagnostics: dict[str, object],
+) -> dict[str, ProviderDiagnostic]:
+    """Read common diagnostics, with a compatibility bridge for cached O1 data."""
+
+    raw = diagnostics.get("providers")
+    if isinstance(raw, dict) and all(
+        isinstance(value, ProviderDiagnostic) for value in raw.values()
+    ):
+        return {str(key): value for key, value in raw.items()}
+
+    legacy: dict[str, ProviderDiagnostic] = {}
+    speech_available = diagnostics.get("speechnote_status") == "available" or (
+        diagnostics.get("speechnote_status") is None
+        and bool(diagnostics.get("installed"))
+        and bool(diagnostics.get("open"))
+    )
+    active = diagnostics.get("active")
+    active_id = getattr(active, "model_id", None)
+    speech_models = tuple(
+        TTSModelInfo(
+            str(model.model_id),
+            str(getattr(model, "label", getattr(model, "name", model.model_id))),
+            "speechnote",
+        )
+        for model in diagnostics.get("models", [])
+        if getattr(model, "model_id", None)
+    )
+    legacy["speechnote"] = ProviderDiagnostic(
+        ProviderStatus(
+            "speechnote",
+            speech_available,
+            ProviderState.AVAILABLE if speech_available else ProviderState.NOT_INSTALLED,
+            message=str(diagnostics["error"]) if diagnostics.get("error") else None,
+            version=(
+                str(diagnostics["speechnote_version"])
+                if diagnostics.get("speechnote_version")
+                else None
+            ),
+            active_model_id=str(active_id) if active_id else None,
+        ),
+        ProviderCapabilities(model_selection=True),
+        speech_models,
+    )
+
+    raw_qwen_status = diagnostics.get("qwen", {})
+    qwen_status = raw_qwen_status if isinstance(raw_qwen_status, dict) else {}
+    qwen_available = qwen_status.get("state") == "idle"
+    raw_qwen_caps = diagnostics.get("qwen_capabilities", {})
+    qwen_caps = raw_qwen_caps if isinstance(raw_qwen_caps, dict) else {}
+    voices = tuple(
+        TTSVoiceInfo(str(value).lower(), str(value).replace("_", " ").title(), "qwen")
+        for value in qwen_caps.get("speakers", FALLBACK_SPEAKERS)
+    )
+    languages = tuple(
+        TTSLanguageInfo(
+            str(value).lower(),
+            str(value).replace("_", " ").title(),
+            "qwen",
+        )
+        for value in qwen_caps.get("languages", FALLBACK_LANGUAGES)
+    )
+    legacy["qwen"] = ProviderDiagnostic(
+        ProviderStatus(
+            "qwen",
+            qwen_available,
+            ProviderState.AVAILABLE if qwen_available else ProviderState.NOT_RUNNING,
+            message=str(qwen_status["last_error"]) if qwen_status.get("last_error") else None,
+            active_model_id=str(qwen_status.get("model") or DEFAULT_MODEL),
+        ),
+        ProviderCapabilities(
+            voice_selection=qwen_caps.get("supports_speaker_selection", True) is True,
+            language_selection=qwen_caps.get("supports_language_selection", True) is True,
+            instruct_control=qwen_caps.get("supports_instruct") is True,
+            voice_cloning=qwen_caps.get("supports_voice_cloning") is True,
+            seed_control=qwen_caps.get("supports_sampling_controls", True) is True,
+            sampling_controls=qwen_caps.get("supports_sampling_controls", True) is True,
+            cpu_execution=True,
+            requires_gpu=True,
+        ),
+        (TTSModelInfo(DEFAULT_MODEL, DEFAULT_MODEL, "qwen"),),
+        voices,
+        languages,
+    )
+    return legacy
+
+
+def _provider_labels(diagnostics: dict[str, object]) -> dict[str, str]:
+    raw = diagnostics.get("provider_labels")
+    labels = (
+        {str(key): str(value) for key, value in raw.items()}
+        if isinstance(raw, dict)
+        else {}
+    )
+    defaults = {"speechnote": "Speech Note", "qwen": "Qwen3-TTS"}
+    return {
+        provider_id: labels.get(provider_id, defaults.get(provider_id, provider_id))
+        for provider_id in _provider_diagnostics(diagnostics)
+    }
 
 
 def _request_project_widget_reset() -> None:
@@ -284,7 +415,7 @@ def _init_state() -> tuple[AppPaths, ProjectStore]:
         st.session_state.recovery_notice = None
         st.session_state.qwen_gallery_records = []
         st.session_state.qwen_gallery_options = dict(DEFAULT_GENERATION_OPTIONS)
-        st.session_state.speechnote_voice_catalog = {}
+        st.session_state.provider_selection_catalogs = {}
         st.session_state.qwen_session_confirmed = False
         st.session_state.qwen_cpu_emergency_confirmed = False
     # ``busy`` existed in v0.1 and could survive an interrupted Streamlit run forever.
@@ -297,8 +428,11 @@ def _init_state() -> tuple[AppPaths, ProjectStore]:
         st.session_state.qwen_gallery_records = []
     if "qwen_gallery_options" not in st.session_state:
         st.session_state.qwen_gallery_options = dict(DEFAULT_GENERATION_OPTIONS)
-    if "speechnote_voice_catalog" not in st.session_state:
-        st.session_state.speechnote_voice_catalog = {}
+    if "provider_selection_catalogs" not in st.session_state:
+        speech_catalog = dict(st.session_state.pop("speechnote_voice_catalog", {}))
+        st.session_state.provider_selection_catalogs = (
+            {"speechnote": speech_catalog} if speech_catalog else {}
+        )
     if "qwen_session_confirmed" not in st.session_state:
         st.session_state.qwen_session_confirmed = False
     if "qwen_cpu_emergency_confirmed" not in st.session_state:
@@ -387,11 +521,7 @@ def _utterance_capabilities(
 ) -> tuple[UtteranceCapabilities, Path | None]:
     audio = _valid_ready_audio(project_dir, utterance)
     tts = effective_tts_config(project, utterance)
-    provider_available = (
-        capabilities.qwen_available
-        if tts.provider == "qwen"
-        else capabilities.speechnote_available
-    )
+    provider_available = capabilities.provider_available(tts.provider)
     return (
         UtteranceCapabilities(
             can_edit=(
@@ -403,7 +533,10 @@ def _utterance_capabilities(
                 and provider_available
                 and utterance.audio_source_kind != "human_recording"
                 and bool(utterance.text.strip())
-                and bool(tts.voice_id)
+                and (
+                    bool(tts.voice_id)
+                    or not capabilities.provider_requires_selection(tts.provider)
+                )
             ),
             can_play=audio is not None,
         ),
@@ -418,48 +551,43 @@ def _project_capabilities(
 ) -> ProjectCapabilities:
     active = GLOBAL_SYNTHESIS_COORDINATOR.active
     has_active_synthesis = active is not None
-    external_state = diagnostics.get(
-        "external_actions_enabled", st.session_state.external_actions_enabled
-    )
-    status = diagnostics.get("speechnote_status")
-    provider_healthy = (
-        status == SpeechNoteAvailabilityStatus.AVAILABLE.value
-        if status is not None
-        else bool(diagnostics["installed"]) and bool(diagnostics["open"])
-    )
-    tts_available = provider_healthy and external_state is not False
-    qwen_status = diagnostics.get("qwen", {})
-    qwen_state = qwen_status.get("state", "offline") if isinstance(qwen_status, dict) else "offline"
+    provider_availability = {
+        provider_id: detail.status.available
+        for provider_id, detail in _provider_diagnostics(diagnostics).items()
+    }
     raw_preflight = diagnostics.get("qwen_preflight")
     preflight = raw_preflight if isinstance(raw_preflight, dict) else None
     preflight_allowed = preflight is None or preflight.get("allowed") is True
     confirmation_required = preflight is not None and preflight_allowed
     confirmed = bool(st.session_state.get("qwen_session_confirmed"))
+    raw_qwen_status = diagnostics.get("qwen", {})
+    qwen_status = raw_qwen_status if isinstance(raw_qwen_status, dict) else {}
     raw_policy = qwen_status.get("policy", {}) if isinstance(qwen_status, dict) else {}
     cpu_allowed = bool(
         isinstance(raw_policy, dict)
         and raw_policy.get("allow_cpu_fallback") is True
         and st.session_state.get("qwen_cpu_emergency_confirmed")
     )
-    qwen_available = (
-        qwen_state == "idle"
-        and (
-            cpu_allowed
-            or (preflight_allowed and (confirmed or not confirmation_required))
-        )
-    )
+    for provider_id, detail in _provider_diagnostics(diagnostics).items():
+        if detail.capabilities.requires_gpu and provider_availability[provider_id]:
+            provider_availability[provider_id] = cpu_allowed or (
+                preflight_allowed and (confirmed or not confirmation_required)
+            )
     playable = [
         _valid_ready_audio(project_dir, utterance) is not None for utterance in project.utterances
     ]
     return ProjectCapabilities(
         can_edit_project=True,
-        can_synthesize=(tts_available or qwen_available) and not has_active_synthesis,
+        can_synthesize=any(provider_availability.values()) and not has_active_synthesis,
         can_build_master=(bool(playable) and all(playable) and not has_active_synthesis),
         can_export_project=bool(project.utterances),
         has_active_synthesis=has_active_synthesis,
         active_utterance_id=active.utterance_id if active else None,
-        speechnote_available=tts_available,
-        qwen_available=qwen_available,
+        provider_availability=provider_availability,
+        provider_capabilities={
+            provider_id: detail.capabilities
+            for provider_id, detail in _provider_diagnostics(diagnostics).items()
+        },
     )
 
 
@@ -488,51 +616,32 @@ def _render_sidebar(
         st.markdown("### SpeechNote Dialogue Studio")
         st.caption("Estudio local de diálogo")
         st.markdown("#### Estado del sistema")
-        _system_line(
-            "Speech Note",
-            capabilities.speechnote_available,
-            "Disponible" if capabilities.speechnote_available else "No disponible",
-        )
-        version = diagnostics.get("speechnote_version")
-        _system_line(
-            "Instalación Flatpak",
-            bool(diagnostics["installed"]),
-            f"versión {version}" if version else "",
-        )
-        _system_line("Aplicación abierta", bool(diagnostics["open"]))
-        external_state = diagnostics.get(
-            "external_actions_enabled", st.session_state.external_actions_enabled
-        )
-        if not diagnostics["open"]:
-            external_state = False
-        _system_line(
-            "Invocación externa",
-            external_state,
-            "por comprobar"
-            if diagnostics["open"] and external_state is None
-            else "requiere Speech Note abierto"
-            if not diagnostics["open"]
-            else "",
-        )
-        _system_line("FFmpeg", bool(diagnostics["ffmpeg"]))
-        active_model = diagnostics.get("active")
-        active_id = getattr(active_model, "model_id", None)
-        active_label = getattr(active_model, "label", None)
-        st.caption(
-            "Modelo activo · "
-            + (
-                f"{active_label} ({active_id})"
-                if active_id and active_label
-                else str(active_id or "ninguno detectado")
+        provider_details = _provider_diagnostics(diagnostics)
+        provider_labels = _provider_labels(diagnostics)
+        for provider_id, detail in provider_details.items():
+            available = capabilities.provider_available(provider_id)
+            version = f" · versión {detail.status.version}" if detail.status.version else ""
+            _system_line(
+                provider_labels[provider_id],
+                available,
+                ("Disponible" if available else "No disponible") + version,
             )
-        )
+            if detail.status.active_model_id:
+                model_labels = {model.model_id: model.name for model in detail.models}
+                active_id = detail.status.active_model_id
+                active_label = model_labels.get(active_id)
+                st.caption(
+                    f"{provider_labels[provider_id]} · modelo activo · "
+                    + (f"{active_label} ({active_id})" if active_label else active_id)
+                )
+            if detail.status.message and not available:
+                st.caption(detail.status.message)
+        _system_line("FFmpeg", bool(diagnostics["ffmpeg"]))
         st.caption(f"Música · {paths.music_dir}")
-        if diagnostics["error"]:
-            st.warning(str(diagnostics["error"]))
-        if st.button("Actualizar voces de Speech Note", use_container_width=True):
+        if st.button("Actualizar proveedores TTS", use_container_width=True):
             _clear_diagnostics_cache()
             st.rerun()
-        if st.button("Abrir app", use_container_width=True):
+        if st.button("Abrir Speech Note", use_container_width=True):
             try:
                 open_speechnote()
                 st.toast("Speech Note se está abriendo")
@@ -667,24 +776,30 @@ def _clear_diagnostics_cache() -> None:
         clear()
 
 
-def _speechnote_models(diagnostics: dict[str, object]) -> dict[str, str]:
-    models = diagnostics.get("models", [])
-    if not isinstance(models, (list, tuple)):
-        return {}
-    return {
-        str(model.model_id): str(model.label)
-        for model in models
-        if getattr(model, "model_id", None)
+def _detected_provider_selections(
+    diagnostics: dict[str, object], provider_id: str
+) -> dict[str, str]:
+    detail = _provider_diagnostics(diagnostics)[provider_id]
+    if detail.capabilities.model_selection:
+        return {model.model_id: model.name for model in detail.models}
+    if detail.capabilities.voice_selection:
+        return {voice.voice_id: voice.name for voice in detail.voices}
+    return {}
+
+
+def _remember_provider_catalogs(diagnostics: dict[str, object]) -> None:
+    catalogs = {
+        str(provider_id): dict(values)
+        for provider_id, values in st.session_state.get(
+            "provider_selection_catalogs", {}
+        ).items()
+        if isinstance(values, dict)
     }
-
-
-def _remember_speechnote_voice_catalog(diagnostics: dict[str, object]) -> None:
-    current = _speechnote_models(diagnostics)
-    if not current:
-        return
-    catalog = dict(st.session_state.get("speechnote_voice_catalog", {}))
-    catalog.update(current)
-    st.session_state.speechnote_voice_catalog = catalog
+    for provider_id in _provider_diagnostics(diagnostics):
+        current = _detected_provider_selections(diagnostics, provider_id)
+        if current:
+            catalogs.setdefault(provider_id, {}).update(current)
+    st.session_state.provider_selection_catalogs = catalogs
 
 
 def _mib(value: object) -> str:
@@ -1039,20 +1154,21 @@ def _render_recovery(
         st.rerun()
 
 
-def _model_options(
-    project: DialogueProject, diagnostics: dict[str, object]
+def _provider_selection_options(
+    project: DialogueProject,
+    diagnostics: dict[str, object],
+    provider_id: str,
 ) -> tuple[list[str], dict[str, str]]:
-    current = _speechnote_models(diagnostics)
-    catalog = dict(st.session_state.get("speechnote_voice_catalog", {}))
-    labels = {voice_id: str(label) for voice_id, label in catalog.items()}
+    current = _detected_provider_selections(diagnostics, provider_id)
+    raw_catalogs = st.session_state.get("provider_selection_catalogs", {})
+    catalogs = raw_catalogs if isinstance(raw_catalogs, dict) else {}
+    raw_catalog = catalogs.get(provider_id, {})
+    catalog = raw_catalog if isinstance(raw_catalog, dict) else {}
+    labels = {selection_id: str(label) for selection_id, label in catalog.items()}
     labels.update(current)
     for speaker in project.speakers:
         config = speaker.tts_config
-        if (
-            config.provider == "speechnote"
-            and config.voice_id
-            and config.voice_id not in labels
-        ):
+        if config.provider == provider_id and config.voice_id and config.voice_id not in labels:
             labels[config.voice_id] = config.voice_label or config.voice_id
     displayed = {
         voice_id: (
@@ -1061,6 +1177,37 @@ def _model_options(
         for voice_id, label in labels.items()
     }
     return list(labels), displayed
+
+
+def _provider_language_options(
+    project: DialogueProject,
+    diagnostics: dict[str, object],
+    provider_id: str,
+) -> list[str]:
+    detail = _provider_diagnostics(diagnostics)[provider_id]
+    languages = [language.language_id for language in detail.languages]
+    for speaker in project.speakers:
+        config = speaker.tts_config
+        if config.provider == provider_id and config.language not in languages:
+            languages.append(config.language)
+    return languages
+
+
+def _provider_ids(
+    project: DialogueProject, diagnostics: dict[str, object]
+) -> list[str]:
+    details = _provider_diagnostics(diagnostics)
+    raw_order = diagnostics.get("provider_order")
+    order = [str(value) for value in raw_order] if isinstance(raw_order, (list, tuple)) else []
+    provider_ids = [provider_id for provider_id in order if provider_id in details]
+    provider_ids.extend(
+        provider_id for provider_id in details if provider_id not in provider_ids
+    )
+    for speaker in project.speakers:
+        provider_id = speaker.tts_config.provider
+        if provider_id not in provider_ids:
+            provider_ids.append(provider_id)
+    return provider_ids
 
 
 QWEN_VOICE_LABELS = {
@@ -1087,14 +1234,11 @@ QWEN_LANGUAGE_LABELS = {
     "russian": "Ruso",
     "spanish": "Español",
 }
-PROVIDER_LABELS = {"speechnote": "Speech Note", "qwen": "Qwen3-TTS"}
-
-
 def _qwen_options(diagnostics: dict[str, object]) -> tuple[list[str], list[str]]:
-    raw = diagnostics.get("qwen_capabilities", {})
-    capabilities = raw if isinstance(raw, dict) else {}
-    speakers = [str(value).lower() for value in capabilities.get("speakers", FALLBACK_SPEAKERS)]
-    languages = [str(value).lower() for value in capabilities.get("languages", FALLBACK_LANGUAGES)]
+    details = _provider_diagnostics(diagnostics)
+    detail = details.get("qwen")
+    speakers = [voice.voice_id for voice in detail.voices] if detail else []
+    languages = [language.language_id for language in detail.languages] if detail else []
     return speakers or list(FALLBACK_SPEAKERS), languages or list(FALLBACK_LANGUAGES)
 
 
@@ -1207,6 +1351,45 @@ def _sampling_controls(
     )
 
 
+def _sampling_options(config: SpeakerTTSConfig) -> SamplingOptions:
+    values = _qwen_defaults(config)
+    return SamplingOptions(
+        seed=int(values["seed"]),
+        max_new_tokens=int(values["max_new_tokens"]),
+        temperature=float(values["temperature"]),
+        top_p=float(values["top_p"]),
+        top_k=int(values["top_k"]),
+        repetition_penalty=float(values["repetition_penalty"]),
+    )
+
+
+def _default_provider_config(
+    project: DialogueProject,
+    diagnostics: dict[str, object],
+    provider_id: str,
+) -> SpeakerTTSConfig:
+    detail = _provider_diagnostics(diagnostics)[provider_id]
+    selections, labels = _provider_selection_options(project, diagnostics, provider_id)
+    languages = _provider_language_options(project, diagnostics, provider_id)
+    if project.language.startswith("es") and "spanish" in languages:
+        language = "spanish"
+    elif "auto" in languages:
+        language = "auto"
+    else:
+        language = languages[0] if languages else "auto"
+    return SpeakerTTSConfig(
+        provider=provider_id,
+        voice_id=selections[0] if selections else "",
+        voice_label=labels.get(selections[0], selections[0]) if selections else "",
+        language=language,
+        generation_options=(
+            dict(DEFAULT_GENERATION_OPTIONS)
+            if detail.capabilities.seed_control or detail.capabilities.sampling_controls
+            else {}
+        ),
+    )
+
+
 def _test_voice(
     paths: AppPaths,
     speaker: SpeakerProfile,
@@ -1218,24 +1401,45 @@ def _test_voice(
     destination = paths.temporary / f"voice-test-{uuid4().hex}.wav"
     test_text = text or f"Hola, soy {speaker.name}. Esta es una prueba de voz."
     with st.spinner(f"Probando la voz de {speaker.name}…"):
-        if config.provider == "qwen":
-            def action() -> object:
-                return QwenClient().synthesize(
-                    text=test_text,
-                    speaker=config.voice_id,
-                    language=config.language,
-                    generation_options=_qwen_defaults(config),
-                    output_path=destination,
-                )
-        else:
-            def action() -> object:
-                return synthesize_text(
-                    config.voice_id,
-                    test_text,
-                    destination,
-                    paths.root,
-                    probe=probe_audio,
-                )
+        provider = create_provider_registry(paths.root).get(config.provider)
+        provider_capabilities = provider.get_capabilities()
+        request = SynthesisRequest(
+            text=test_text,
+            output_path=destination,
+            model_id=(config.voice_id if provider_capabilities.model_selection else None),
+            voice_id=(config.voice_id if provider_capabilities.voice_selection else None),
+            language=(
+                config.language if provider_capabilities.language_selection else None
+            ),
+            instruction_text=config.instruction_text,
+            sampling=(
+                _sampling_options(config)
+                if provider_capabilities.seed_control
+                or provider_capabilities.sampling_controls
+                else None
+            ),
+            execution_mode=(
+                "cpu"
+                if provider_capabilities.cpu_execution
+                and st.session_state.get("qwen_cpu_emergency_confirmed")
+                else "default"
+            ),
+            confirm_cpu_fallback=bool(
+                provider_capabilities.cpu_execution
+                and st.session_state.get("qwen_cpu_emergency_confirmed")
+            ),
+        )
+
+        def action() -> object:
+            result = provider.synthesize(request)
+            if not result.ok:
+                if result.error_code is ProviderErrorCode.PROVIDER_BUSY:
+                    raise SynthesisBusyError(
+                        result.message or "El proveedor TTS está ocupado"
+                    )
+                raise ProviderSynthesisError(result)
+            return result
+
         run_with_synthesis_state(
             GLOBAL_SYNTHESIS_COORDINATOR,
             f"voice-test-{config.provider}-{config.voice_id}",
@@ -1266,11 +1470,13 @@ def _queue_speaker_widget_reset(speaker_id: str) -> None:
 def _apply_speaker_widget_resets(project: DialogueProject) -> None:
     pending = set(st.session_state.pop("speaker_widget_resets", []))
     for speaker_id in pending:
+        provider_id = project.speaker(speaker_id).tts_config.provider
         prefixes = (
             f"speaker-provider-{speaker_id}",
             f"speaker-voice-{speaker_id}",
             f"speaker-language-{speaker_id}",
-            f"speaker-qwen-{speaker_id}-",
+            f"speaker-instruction-{speaker_id}",
+            f"speaker-{provider_id}-{speaker_id}-",
         )
         for key in list(st.session_state):
             if any(key == prefix or key.startswith(prefix) for prefix in prefixes):
@@ -1292,21 +1498,18 @@ def _render_speakers(
     st.markdown("## Hablantes")
     st.caption("Cada voz se aplica a todas las intervenciones de ese hablante.")
     _apply_speaker_widget_resets(project)
-    speech_options, speech_labels = _model_options(project, diagnostics)
-    current_speech_models = _speechnote_models(diagnostics)
-    preserved_speech_models = st.session_state.get("speechnote_voice_catalog", {})
-    configured_speech_models = {
-        speaker.tts_config.voice_id
-        for speaker in project.speakers
-        if speaker.tts_config.provider == "speechnote" and speaker.tts_config.voice_id
-    }
-    st.caption(
-        "Speech Note · "
-        f"{len(current_speech_models)} disponibles ahora · "
-        f"{len(preserved_speech_models)} conservadas · "
-        f"{len(configured_speech_models)} configuradas"
-    )
-    qwen_voices, qwen_languages = _qwen_options(diagnostics)
+    details = _provider_diagnostics(diagnostics)
+    labels = _provider_labels(diagnostics)
+    provider_ids = _provider_ids(project, diagnostics)
+    for provider_id, detail in details.items():
+        selection_count = len(
+            detail.models
+            if detail.capabilities.model_selection
+            else detail.voices
+            if detail.capabilities.voice_selection
+            else ()
+        )
+        st.caption(f"{labels[provider_id]} · {selection_count} selecciones detectadas")
     for speaker in list(project.speakers):
         config = speaker.tts_config
         color = COLORS.get(speaker.color_key, COLORS["accent"])
@@ -1327,28 +1530,14 @@ def _render_speakers(
                 _reset_artifacts()
             provider = columns[1].selectbox(
                 "Motor de voz",
-                list(PROVIDER_LABELS),
-                index=list(PROVIDER_LABELS).index(config.provider),
-                format_func=lambda value: PROVIDER_LABELS[value],
+                provider_ids,
+                index=provider_ids.index(config.provider),
+                format_func=lambda value: labels.get(value, f"{value} · no registrado"),
                 key=f"speaker-provider-{speaker.speaker_id}",
                 disabled=not capabilities.can_edit_project,
             )
             if provider != config.provider:
-                if provider == "qwen":
-                    replacement = SpeakerTTSConfig(
-                        provider="qwen",
-                        voice_id=qwen_voices[0],
-                        voice_label=QWEN_VOICE_LABELS.get(qwen_voices[0], qwen_voices[0]),
-                        language="spanish" if project.language.startswith("es") else "auto",
-                        generation_options=dict(DEFAULT_GENERATION_OPTIONS),
-                    )
-                else:
-                    voice_id = speech_options[0] if speech_options else ""
-                    replacement = SpeakerTTSConfig(
-                        provider="speechnote",
-                        voice_id=voice_id,
-                        voice_label=speech_labels.get(voice_id, voice_id),
-                    )
+                replacement = _default_provider_config(project, diagnostics, provider)
                 update_speaker_tts(project, speaker.speaker_id, replacement)
                 _queue_speaker_widget_reset(speaker.speaker_id)
                 _reset_artifacts()
@@ -1365,98 +1554,126 @@ def _render_speakers(
                 speaker.color_key = color_key
                 project.touch()
 
-            if config.provider == "qwen":
-                voice_id = config.voice_id if config.voice_id in qwen_voices else qwen_voices[0]
-                voice_key = f"speaker-voice-{speaker.speaker_id}"
-                voice = st.selectbox(
-                    "Voz",
-                    qwen_voices,
-                    format_func=lambda value: QWEN_VOICE_LABELS.get(value, value),
-                    key=voice_key,
-                    disabled=not capabilities.can_edit_project,
-                    **_selectbox_model_default(
-                        st.session_state, voice_key, qwen_voices, voice_id
-                    ),
+            detail = details.get(config.provider)
+            if detail is None:
+                st.warning(
+                    f"El proveedor {config.provider} no está registrado en esta instalación."
                 )
-                language_id = (
-                    config.language if config.language in qwen_languages else qwen_languages[0]
+            else:
+                provider_caps = detail.capabilities
+                selections, selection_labels = _provider_selection_options(
+                    project, diagnostics, config.provider
                 )
-                language = st.selectbox(
-                    "Idioma",
-                    qwen_languages,
-                    index=qwen_languages.index(language_id),
-                    format_func=lambda value: QWEN_LANGUAGE_LABELS.get(value, value.title()),
-                    key=f"speaker-language-{speaker.speaker_id}",
-                    disabled=not capabilities.can_edit_project,
-                )
-                st.caption(
-                    "Qwen 0.6B no admite instrucciones emocionales; sólo se envían voz, "
-                    "idioma y opciones de sampling confirmadas."
-                )
-                with st.expander("Opciones avanzadas de generación"):
-                    generation_options, reset = _sampling_controls(
-                        config,
-                        key_prefix=f"speaker-qwen-{speaker.speaker_id}",
+                voice = config.voice_id
+                voice_label = config.voice_label
+                language = config.language
+                generation_options = dict(config.generation_options)
+                instruction_text = config.instruction_text
+                reset = False
+
+                if provider_caps.model_selection or provider_caps.voice_selection:
+                    choices = selections or [config.voice_id]
+                    current = config.voice_id if config.voice_id in choices else choices[0]
+                    selection_label = (
+                        "Modelo" if provider_caps.model_selection else "Voz"
+                    )
+                    voice_key = f"speaker-voice-{speaker.speaker_id}"
+                    voice = st.selectbox(
+                        selection_label,
+                        choices,
+                        format_func=lambda value, current_labels=selection_labels: (
+                            current_labels.get(
+                                value, value or "Sin selecciones detectadas"
+                            )
+                        ),
+                        key=voice_key,
+                        disabled=not capabilities.can_edit_project,
+                        **_selectbox_model_default(
+                            st.session_state, voice_key, choices, current
+                        ),
+                    )
+                    if voice != config.voice_id:
+                        voice_label = selection_labels.get(voice, voice)
+                else:
+                    st.caption("Este proveedor no requiere elegir modelo ni voz.")
+
+                if provider_caps.language_selection:
+                    languages = _provider_language_options(
+                        project, diagnostics, config.provider
+                    )
+                    choices = languages or [config.language]
+                    current_language = (
+                        config.language if config.language in choices else choices[0]
+                    )
+                    language = st.selectbox(
+                        "Idioma",
+                        choices,
+                        index=choices.index(current_language),
+                        format_func=lambda value: QWEN_LANGUAGE_LABELS.get(
+                            value, value.title()
+                        ),
+                        key=f"speaker-language-{speaker.speaker_id}",
                         disabled=not capabilities.can_edit_project,
                     )
+
+                if provider_caps.instruct_control:
+                    instruction_text = st.text_input(
+                        "Instrucción de voz",
+                        value=config.instruction_text or "",
+                        key=f"speaker-instruction-{speaker.speaker_id}",
+                        disabled=not capabilities.can_edit_project,
+                    ).strip() or None
+                elif config.instruction_text:
+                    st.warning("La configuración guardada usa una instrucción no soportada.")
+
+                if provider_caps.seed_control or provider_caps.sampling_controls:
+                    with st.expander("Opciones avanzadas de generación"):
+                        generation_options, reset = _sampling_controls(
+                            config,
+                            key_prefix=f"speaker-{config.provider}-{speaker.speaker_id}",
+                            disabled=not capabilities.can_edit_project,
+                        )
+
                 updated = SpeakerTTSConfig(
-                    provider="qwen",
+                    provider=config.provider,
                     voice_id=voice,
-                    voice_label=QWEN_VOICE_LABELS.get(voice, voice),
+                    voice_label=voice_label,
                     language=language,
                     generation_options=generation_options,
+                    instruction_text=instruction_text,
                 )
-                qwen_changed = (
+                sampling_changed = bool(
+                    (provider_caps.seed_control or provider_caps.sampling_controls)
+                    and generation_options != _qwen_defaults(config)
+                )
+                if (
                     updated.voice_id != config.voice_id
                     or updated.language != config.language
-                    or generation_options != _qwen_defaults(config)
-                )
-                if qwen_changed:
+                    or updated.instruction_text != config.instruction_text
+                    or sampling_changed
+                ):
                     update_speaker_tts(project, speaker.speaker_id, updated)
                     _reset_artifacts()
                     if reset:
                         st.rerun()
-            else:
-                if speech_options:
-                    current = (
-                        config.voice_id if config.voice_id in speech_options else speech_options[0]
-                    )
-                    voice_key = f"speaker-voice-{speaker.speaker_id}"
-                    voice = st.selectbox(
-                        "Voz",
-                        speech_options,
-                        format_func=lambda value: speech_labels[value],
-                        key=voice_key,
-                        disabled=not capabilities.can_edit_project,
-                        **_selectbox_model_default(
-                            st.session_state, voice_key, speech_options, current
-                        ),
-                    )
-                    if voice != config.voice_id:
-                        update_speaker_voice(
-                            project, speaker.speaker_id, voice, speech_labels[voice]
-                        )
-                        _reset_artifacts()
-                else:
-                    st.text_input(
-                        "ID de voz",
-                        config.voice_id,
-                        disabled=True,
-                        help="Abre Speech Note y actualiza el diagnóstico.",
-                    )
+
             actions = st.columns([1, 1, 3])
-            provider_available = (
-                capabilities.qwen_available
-                if config.provider == "qwen"
-                else capabilities.speechnote_available
-            )
+            provider_available = capabilities.provider_available(config.provider)
             if actions[0].button(
                 "Probar voz",
                 key=f"test-voice-{speaker.speaker_id}",
                 disabled=(
-                    not config.voice_id
+                    detail is None
                     or not provider_available
                     or capabilities.has_active_synthesis
+                    or bool(
+                        detail
+                        and (
+                            detail.capabilities.model_selection
+                            or detail.capabilities.voice_selection
+                        )
+                        and not config.voice_id
+                    )
                 ),
             ):
                 try:
@@ -1465,8 +1682,7 @@ def _render_speakers(
                 except (
                     OSError,
                     ValueError,
-                    SpeechNoteError,
-                    QwenClientError,
+                    ProviderSynthesisError,
                     SynthesisBusyError,
                 ) as exc:
                     st.error(str(exc))
@@ -1488,6 +1704,9 @@ def _render_speakers(
         st.audio(preview, format="audio/wav")
 
     with st.expander("Añadir hablante"):
+        registered_provider_ids = [
+            provider_id for provider_id in provider_ids if provider_id in details
+        ]
         name = st.text_input(
             "Nombre",
             placeholder="Narradora",
@@ -1496,49 +1715,43 @@ def _render_speakers(
         )
         new_provider = st.selectbox(
             "Motor de voz",
-            list(PROVIDER_LABELS),
-            format_func=lambda value: PROVIDER_LABELS[value],
+            registered_provider_ids,
+            format_func=lambda value: labels.get(value, value),
             key="new-speaker-provider",
             disabled=not capabilities.can_edit_project,
         )
-        if new_provider == "qwen":
+        new_tts = _default_provider_config(project, diagnostics, new_provider)
+        new_detail = details[new_provider]
+        new_selections, new_selection_labels = _provider_selection_options(
+            project, diagnostics, new_provider
+        )
+        if new_detail.capabilities.model_selection or new_detail.capabilities.voice_selection:
             new_voice = st.selectbox(
-                "Voz Qwen",
-                qwen_voices,
-                format_func=lambda value: QWEN_VOICE_LABELS.get(value, value),
-                key="new-speaker-qwen-voice",
+                "Modelo" if new_detail.capabilities.model_selection else "Voz",
+                new_selections or [new_tts.voice_id],
+                format_func=lambda value: new_selection_labels.get(
+                    value, value or "Sin selecciones detectadas"
+                ),
+                key=f"new-speaker-{new_provider}-voice",
                 disabled=not capabilities.can_edit_project,
             )
+            new_tts.voice_id = new_voice
+            new_tts.voice_label = new_selection_labels.get(new_voice, new_voice)
+        if new_detail.capabilities.language_selection:
+            new_languages = _provider_language_options(project, diagnostics, new_provider)
             new_language = st.selectbox(
-                "Idioma Qwen",
-                qwen_languages,
+                "Idioma",
+                new_languages or [new_tts.language],
                 index=(
-                    qwen_languages.index("spanish") if "spanish" in qwen_languages else 0
+                    new_languages.index(new_tts.language)
+                    if new_tts.language in new_languages
+                    else 0
                 ),
                 format_func=lambda value: QWEN_LANGUAGE_LABELS.get(value, value.title()),
-                key="new-speaker-qwen-language",
+                key=f"new-speaker-{new_provider}-language",
                 disabled=not capabilities.can_edit_project,
             )
-            new_tts = SpeakerTTSConfig(
-                provider="qwen",
-                voice_id=new_voice,
-                voice_label=QWEN_VOICE_LABELS.get(new_voice, new_voice),
-                language=new_language,
-                generation_options=dict(DEFAULT_GENERATION_OPTIONS),
-            )
-        else:
-            new_voice = st.selectbox(
-                "Voz Speech Note",
-                speech_options or [""],
-                format_func=lambda value: speech_labels.get(value, "Sin voces detectadas"),
-                key="new-speaker-speechnote-voice",
-                disabled=not capabilities.can_edit_project,
-            )
-            new_tts = SpeakerTTSConfig(
-                provider="speechnote",
-                voice_id=new_voice,
-                voice_label=speech_labels.get(new_voice, new_voice),
-            )
+            new_tts.language = new_language
         color = st.selectbox(
             "Color",
             list(COLORS),
@@ -1619,7 +1832,7 @@ def _render_qwen_gallery(
             "Generar comparativa",
             type="primary",
             disabled=(
-                not capabilities.qwen_available
+                not capabilities.provider_available("qwen")
                 or capabilities.has_active_synthesis
                 or not text.strip()
                 or not selected_voices
@@ -1734,6 +1947,7 @@ def _run_generation(
     directory = _ensure_saved(store)
     progress = st.progress(0, text="Preparando síntesis…")
     failures = 0
+    provider_registry = create_provider_registry(paths.root)
     try:
         total = len(utterance_ids)
         for index, utterance_id in enumerate(utterance_ids, start=1):
@@ -1763,11 +1977,12 @@ def _run_generation(
                 )
                 continue
             output_paths = prepare_generation_paths(directory, utterance, paths.root)
+            provider = provider_registry.get(tts.provider)
             progress.progress(
                 (index - 1) / total,
                 text=(
                     f"Intervención {index} de {total} · {voice.name} · "
-                    f"{PROVIDER_LABELS[tts.provider]} / {tts.voice_id} · sintetizando"
+                    f"{provider.display_name} / {tts.voice_id} · sintetizando"
                 ),
             )
             try:
@@ -1781,6 +1996,7 @@ def _run_generation(
                         directory,
                         current_id,
                         paths.root,
+                        provider_registry=provider_registry,
                         output_paths=current_paths,
                         global_rules=st.session_state.global_pronunciation_rules,
                         allow_pronunciation_fallback=bool(
@@ -1789,7 +2005,7 @@ def _run_generation(
                                 False,
                             )
                         ),
-                        qwen_execution_mode=(
+                        execution_mode=(
                             "cpu"
                             if st.session_state.get("qwen_cpu_emergency_confirmed")
                             else "cuda"
@@ -1803,18 +2019,13 @@ def _run_generation(
                     GlobalPronunciationStore(paths).save(
                         st.session_state.global_pronunciation_rules
                     )
-                if tts.provider == "speechnote":
-                    st.session_state.external_actions_enabled = True
             except SynthesisBusyError:
                 failures += 1
                 st.info(f"Sintetizando intervención {utterance.order:02d}…")
-            except SpeechNoteSynthesisError as exc:
+            except ProviderSynthesisError as exc:
                 failures += 1
-                if exc.code is SpeechNoteErrorCode.EXTERNAL_ACTIONS_DISABLED:
-                    st.session_state.external_actions_enabled = False
                 st.error(
-                    f"Intervención {utterance.order}: "
-                    "No se pudo generar esta intervención con Speech Note."
+                    f"Intervención {utterance.order} · {provider.display_name}: {exc}"
                 )
             except (OSError, RuntimeError, ValueError) as exc:
                 failures += 1
@@ -1846,8 +2057,9 @@ def _render_utterance_tts_override(
     *,
     disabled: bool,
 ) -> None:
-    speech_options, speech_labels = _model_options(project, diagnostics)
-    qwen_voices, qwen_languages = _qwen_options(diagnostics)
+    details = _provider_diagnostics(diagnostics)
+    labels = _provider_labels(diagnostics)
+    provider_ids = _provider_ids(project, diagnostics)
     existing = utterance.tts_override
     enabled = st.checkbox(
         "Usar configuración de voz específica",
@@ -1875,77 +2087,101 @@ def _render_utterance_tts_override(
     effective = effective_tts_config(project, utterance)
     provider = st.selectbox(
         "Motor de voz para esta intervención",
-        list(PROVIDER_LABELS),
-        index=list(PROVIDER_LABELS).index(effective.provider),
-        format_func=lambda value: PROVIDER_LABELS[value],
+        provider_ids,
+        index=provider_ids.index(effective.provider),
+        format_func=lambda value: labels.get(value, f"{value} · no registrado"),
         key=f"utterance-provider-{utterance.utterance_id}",
         disabled=disabled,
     )
-    if provider == "qwen":
-        current_voice = (
-            effective.voice_id if effective.voice_id in qwen_voices else qwen_voices[0]
-        )
+    detail = details.get(provider)
+    if detail is None:
+        st.warning(f"El proveedor {provider} no está registrado en esta instalación.")
+        return
+    config = (
+        effective
+        if provider == effective.provider
+        else _default_provider_config(project, diagnostics, provider)
+    )
+    provider_caps = detail.capabilities
+    selections, selection_labels = _provider_selection_options(
+        project, diagnostics, provider
+    )
+    voice = config.voice_id
+    language = config.language
+    instruction_text = config.instruction_text
+    options = dict(config.generation_options)
+    reset = False
+    if provider_caps.model_selection or provider_caps.voice_selection:
+        choices = selections or [config.voice_id]
+        current_voice = config.voice_id if config.voice_id in choices else choices[0]
         voice = st.selectbox(
-            "Voz Qwen para esta intervención",
-            qwen_voices,
-            index=qwen_voices.index(current_voice),
-            format_func=lambda value: QWEN_VOICE_LABELS.get(value, value),
-            key=f"utterance-qwen-voice-{utterance.utterance_id}",
+            (
+                "Modelo para esta intervención"
+                if provider_caps.model_selection
+                else "Voz para esta intervención"
+            ),
+            choices,
+            index=choices.index(current_voice),
+            format_func=lambda value: selection_labels.get(value, value),
+            key=f"utterance-{provider}-voice-{utterance.utterance_id}",
             disabled=disabled,
         )
+    if provider_caps.language_selection:
+        languages = _provider_language_options(project, diagnostics, provider)
+        choices = languages or [config.language]
         current_language = (
-            effective.language if effective.language in qwen_languages else qwen_languages[0]
+            config.language if config.language in choices else choices[0]
         )
         language = st.selectbox(
-            "Idioma Qwen para esta intervención",
-            qwen_languages,
-            index=qwen_languages.index(current_language),
+            "Idioma para esta intervención",
+            choices,
+            index=choices.index(current_language),
             format_func=lambda value: QWEN_LANGUAGE_LABELS.get(value, value.title()),
-            key=f"utterance-qwen-language-{utterance.utterance_id}",
+            key=f"utterance-{provider}-language-{utterance.utterance_id}",
             disabled=disabled,
         )
-        st.caption("El modelo 0.6B no admite un override de instrucción emocional.")
+    if provider_caps.instruct_control:
+        instruction_text = st.text_input(
+            "Instrucción para esta intervención",
+            value=config.instruction_text or "",
+            key=f"utterance-{provider}-instruction-{utterance.utterance_id}",
+            disabled=disabled,
+        ).strip() or None
+    elif config.instruction_text:
+        st.warning("La configuración guardada usa una instrucción no soportada.")
+    if provider_caps.seed_control or provider_caps.sampling_controls:
         with st.expander("Opciones avanzadas del override"):
             options, reset = _sampling_controls(
-                effective,
-                key_prefix=f"utterance-qwen-{utterance.utterance_id}",
+                config,
+                key_prefix=f"utterance-{provider}-{utterance.utterance_id}",
                 disabled=disabled,
             )
-    else:
-        current_voice = (
-            effective.voice_id if effective.voice_id in speech_options else ""
-        )
-        choices = speech_options or [current_voice]
-        voice = st.selectbox(
-            "Voz Speech Note para esta intervención",
-            choices,
-            index=choices.index(current_voice) if current_voice in choices else 0,
-            format_func=lambda value: speech_labels.get(value, value or "Sin voz detectada"),
-            key=f"utterance-speechnote-voice-{utterance.utterance_id}",
-            disabled=disabled,
-        )
-        language = effective.language
-        options = {}
-        reset = False
     base = project.speaker(utterance.speaker_id).tts_config
-    current_options = _qwen_defaults(effective) if provider == "qwen" else {}
+    has_sampling = provider_caps.seed_control or provider_caps.sampling_controls
+    current_options = _qwen_defaults(effective) if has_sampling else {}
     desired_changed = (
         provider != effective.provider
         or voice != effective.voice_id
         or language != effective.language
         or options != current_options
+        or instruction_text != effective.instruction_text
     )
     updated = UtteranceTTSOverride(
         provider=provider if provider != base.provider else None,
         voice_id=voice if voice != base.voice_id else None,
         language=language if language != base.language else None,
-        generation_options={
-            name: value
-            for name, value in options.items()
-            if value != _qwen_defaults(base).get(name)
-        }
-        if provider == "qwen"
-        else {},
+        generation_options=(
+            {
+                name: value
+                for name, value in options.items()
+                if value != _qwen_defaults(base).get(name)
+            }
+            if has_sampling
+            else {}
+        ),
+        instruction_text=(
+            instruction_text if instruction_text != base.instruction_text else None
+        ),
     )
     if desired_changed:
         update_utterance_tts_override(project, utterance.utterance_id, updated)
@@ -2197,15 +2433,25 @@ def _render_utterance_audio_source(
     utterance: Utterance,
     store: ProjectStore,
     paths: AppPaths,
+    diagnostics: dict[str, object],
     *,
     disabled: bool,
 ) -> None:
     source_key = f"utterance-audio-source-{utterance.utterance_id}"
+    provider_id = effective_tts_config(project, utterance).provider
+    source_options = [provider_id, "human_recording"]
+    if utterance.audio_source_kind not in source_options:
+        source_options.insert(0, utterance.audio_source_kind)
+    labels = _provider_labels(diagnostics)
     selected = st.selectbox(
         "Origen del audio",
-        list(AUDIO_SOURCE_LABELS),
-        index=list(AUDIO_SOURCE_LABELS).index(utterance.audio_source_kind),
-        format_func=lambda value: AUDIO_SOURCE_LABELS[value],
+        source_options,
+        index=source_options.index(utterance.audio_source_kind),
+        format_func=lambda value: (
+            HUMAN_RECORDING_LABEL
+            if value == "human_recording"
+            else labels.get(value, value)
+        ),
         key=source_key,
         disabled=disabled,
     )
@@ -2339,6 +2585,7 @@ def _render_utterances(
                 utterance,
                 store,
                 paths,
+                diagnostics,
                 disabled=not utterance_capabilities.can_edit,
             )
             with st.expander("Override de voz"):
@@ -2475,7 +2722,12 @@ def _render_global_actions(
             item.audio_source_kind == "human_recording"
             or (
                 item.text.strip()
-                and effective_tts_config(project, item).voice_id
+                and (
+                    effective_tts_config(project, item).voice_id
+                    or not capabilities.provider_requires_selection(
+                        effective_tts_config(project, item).provider
+                    )
+                )
             )
         )
     ]
@@ -2483,7 +2735,15 @@ def _render_global_actions(
         item.utterance_id
         for item in project.utterances
         if item.audio_source_kind == "human_recording"
-        or (item.text.strip() and effective_tts_config(project, item).voice_id)
+        or (
+            item.text.strip()
+            and (
+                effective_tts_config(project, item).voice_id
+                or not capabilities.provider_requires_selection(
+                    effective_tts_config(project, item).provider
+                )
+            )
+        )
     ]
     can_generate_all = len(all_nonempty) == len(project.utterances) and bool(all_nonempty)
 
@@ -2494,10 +2754,8 @@ def _render_global_actions(
         return all(
             True
             if item.audio_source_kind == "human_recording"
-            else (
-                capabilities.qwen_available
-                if effective_tts_config(project, item).provider == "qwen"
-                else capabilities.speechnote_available
+            else capabilities.provider_available(
+                effective_tts_config(project, item).provider
             )
             for item in selected
         )
@@ -2656,7 +2914,7 @@ def main() -> None:
         st.error(f"No se pudo preparar la carpeta de trabajo: {exc}")
         st.stop()
     diagnostics = system_diagnostics()
-    _remember_speechnote_voice_catalog(diagnostics)
+    _remember_provider_catalogs(diagnostics)
     project: DialogueProject = st.session_state.project
     project_dir = Path(st.session_state.project_dir) if st.session_state.project_dir else None
     capabilities = _project_capabilities(project, diagnostics, project_dir)

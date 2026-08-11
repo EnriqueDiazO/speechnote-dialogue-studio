@@ -509,17 +509,20 @@ def _render_preview(
             label_visibility="collapsed",
         )
         speaker = project.speaker(selected)
-        provider_available = (
-            capabilities.qwen_available
-            if speaker.tts_config.provider == "qwen"
-            else capabilities.speechnote_available
+        provider_available = capabilities.provider_available(
+            speaker.tts_config.provider
         )
         if actions[2].button(
             "Probar con voz seleccionada",
             disabled=(
                 not provider_available
                 or capabilities.has_active_synthesis
-                or not speaker.tts_config.voice_id
+                or (
+                    capabilities.provider_requires_selection(
+                        speaker.tts_config.provider
+                    )
+                    and not speaker.tts_config.voice_id
+                )
             ),
         ):
             try:

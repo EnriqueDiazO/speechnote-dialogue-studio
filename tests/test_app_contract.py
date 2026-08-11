@@ -14,6 +14,13 @@ from dialogue_studio.qwen_preview import QwenPreview
 from dialogue_studio.recovery import LEGACY_BUSY_MESSAGE
 from dialogue_studio.speechnote import TTSModel
 from dialogue_studio.synthesis import SynthesisCoordinator
+from dialogue_studio.tts import (
+    ProviderCapabilities,
+    ProviderState,
+    ProviderStatus,
+    TTSLanguageInfo,
+    TTSVoiceInfo,
+)
 
 
 def _button(app: AppTest, label: str, occurrence: int = 0):
@@ -89,7 +96,8 @@ def test_sidebar_shows_speechnote_availability_version_and_active_model(
     assert any("Speech Note Disponible" in item.value for item in app.markdown)
     assert any("versión 4.8.4" in item.value for item in app.markdown)
     assert any(
-        item.value == "Modelo activo · Profesor (es_piper_mx_claude_high)"
+        item.value
+        == "Speech Note · modelo activo · Profesor (es_piper_mx_claude_high)"
         for item in app.caption
     )
 
@@ -261,7 +269,7 @@ def test_speechnote_refresh_preserves_last_seen_unassigned_voices_when_closed(
     configured_voice = speaker.tts_config.voice_id
     voice_menu = _keyed(app.selectbox, f"speaker-voice-{speaker.speaker_id}")
     assert "Voz extra no asignada" in voice_menu.options
-    assert _button(app, "Actualizar voces de Speech Note")
+    assert _button(app, "Actualizar proveedores TTS")
 
     closed = _diagnostics(tts_available=False)
     closed["models"] = []
@@ -272,7 +280,7 @@ def test_speechnote_refresh_preserves_last_seen_unassigned_voices_when_closed(
     voice_menu = _keyed(app.selectbox, f"speaker-voice-{speaker.speaker_id}")
     assert any(option.startswith("Voz extra no asignada") for option in voice_menu.options)
     assert speaker.tts_config.voice_id == configured_voice
-    assert _button(app, "Actualizar voces de Speech Note")
+    assert _button(app, "Actualizar proveedores TTS")
 
 
 def test_speaker_voice_uses_model_default_only_before_widget_state_exists(
@@ -282,13 +290,13 @@ def test_speaker_voice_uses_model_default_only_before_widget_state_exists(
     monkeypatch.setattr(ui.AppPaths, "discover", classmethod(lambda cls: paths))
     monkeypatch.setattr(ui, "system_diagnostics", lambda: _diagnostics(tts_available=True))
     calls = []
-    update = ui.update_speaker_voice
+    update = ui.update_speaker_tts
 
-    def tracked_update(project, speaker_id, model_id, model_label):
-        calls.append((speaker_id, model_id))
-        update(project, speaker_id, model_id, model_label)
+    def tracked_update(project, speaker_id, config):
+        calls.append((speaker_id, config.voice_id))
+        update(project, speaker_id, config)
 
-    monkeypatch.setattr(ui, "update_speaker_voice", tracked_update)
+    monkeypatch.setattr(ui, "update_speaker_tts", tracked_update)
     app = AppTest.from_file("app.py", default_timeout=30).run()
     speaker = app.session_state.project.speakers[0]
     key = f"speaker-voice-{speaker.speaker_id}"
@@ -727,7 +735,7 @@ def test_rendering_does_not_generate_or_modify_files(monkeypatch, tmp_path: Path
         raise AssertionError("Renderizar no debe sintetizar")
 
     monkeypatch.setattr(ui, "generate_utterance", forbidden)
-    monkeypatch.setattr(ui, "synthesize_text", forbidden)
+    monkeypatch.setattr(ui, "_test_voice", forbidden)
     app = AppTest.from_file("app.py", default_timeout=30).run()
     before = sorted(
         path.relative_to(paths.root) for path in paths.root.rglob("*") if path.is_file()
@@ -856,7 +864,58 @@ def test_qwen_character_menu_exposes_real_capabilities_without_expression_contro
         for item in collection
     }
     assert not {"Emoción", "Estilo", "Ritmo", "Intensidad", "Pausas", "Claridad"} & active_labels
-    assert any("no admite instrucciones" in item.value.lower() for item in app.info)
+    assert not any(item.label == "Instrucción de voz" for item in app.text_input)
+
+
+def test_registered_future_provider_controls_are_driven_by_capabilities(
+    monkeypatch, tmp_path: Path
+) -> None:
+    paths = AppPaths(tmp_path / "Music")
+    diagnostics = _diagnostics(tts_available=True)
+    providers = ui._provider_diagnostics(diagnostics)
+    providers["future_local"] = ui.ProviderDiagnostic(
+        ProviderStatus("future_local", True, ProviderState.AVAILABLE),
+        ProviderCapabilities(
+            voice_selection=True,
+            language_selection=True,
+            instruct_control=True,
+        ),
+        voices=(TTSVoiceInfo("atlas", "Atlas", "future_local"),),
+        languages=(TTSLanguageInfo("spanish", "Español", "future_local"),),
+    )
+    diagnostics.update(
+        {
+            "providers": providers,
+            "provider_order": ["speechnote", "qwen", "future_local"],
+            "provider_labels": {
+                "speechnote": "Speech Note",
+                "qwen": "Qwen3-TTS",
+                "future_local": "Future Local",
+            },
+        }
+    )
+    monkeypatch.setattr(ui.AppPaths, "discover", classmethod(lambda cls: paths))
+    monkeypatch.setattr(ui, "system_diagnostics", lambda: diagnostics)
+
+    app = AppTest.from_file("app.py", default_timeout=30).run()
+    speaker = app.session_state.project.speakers[0]
+    provider_menu = _keyed(app.selectbox, f"speaker-provider-{speaker.speaker_id}")
+    assert provider_menu.options == ["Speech Note", "Qwen3-TTS", "Future Local"]
+    provider_menu.select("future_local").run()
+
+    speaker = app.session_state.project.speakers[0]
+    assert speaker.tts_config.provider == "future_local"
+    assert _keyed(app.selectbox, f"speaker-voice-{speaker.speaker_id}").options == [
+        "Atlas"
+    ]
+    assert _keyed(app.selectbox, f"speaker-language-{speaker.speaker_id}").value == (
+        "spanish"
+    )
+    assert _keyed(app.text_input, f"speaker-instruction-{speaker.speaker_id}")
+    assert not any(
+        str(item.key).startswith(f"speaker-future_local-{speaker.speaker_id}-")
+        for item in app.number_input
+    )
 
 
 def test_qwen_sampling_and_utterance_override_persist_and_mark_stale(

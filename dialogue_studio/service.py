@@ -529,7 +529,8 @@ def generate_utterance(
     global_rules: list[PronunciationRule] | tuple[PronunciationRule, ...] = (),
     pronunciation_engine: PronunciationEngine | None = None,
     allow_pronunciation_fallback: bool = False,
-    qwen_execution_mode: str = "cuda",
+    execution_mode: str = "default",
+    qwen_execution_mode: str | None = None,
     confirm_cpu_fallback: bool = False,
 ) -> Utterance:
     utterance = next(item for item in project.utterances if item.utterance_id == utterance_id)
@@ -541,8 +542,6 @@ def generate_utterance(
     tts = effective_tts_config(project, utterance)
     if not utterance.text.strip():
         raise ValueError("No se puede sintetizar una intervención vacía")
-    if not tts.voice_id.strip():
-        raise ValueError(f"{speaker.name} no tiene una voz asignada")
     try:
         pronunciation = effective_pronunciation_result(
             project,
@@ -615,7 +614,12 @@ def generate_utterance(
         provider = registry.get(tts.provider)
         capabilities = provider.get_capabilities()
         selection_id = tts.voice_id.strip()
+        if (
+            capabilities.model_selection or capabilities.voice_selection
+        ) and not selection_id:
+            raise ValueError(f"{speaker.name} no tiene una voz o modelo asignado")
         sampling = _sampling_options(tts.generation_options)
+        requested_execution_mode = qwen_execution_mode or execution_mode
         request = SynthesisRequest(
             text=effective_text,
             output_path=paths.raw,
@@ -623,13 +627,9 @@ def generate_utterance(
             voice_id=selection_id if capabilities.voice_selection else None,
             language=tts.language if capabilities.language_selection else None,
             instruction_text=tts.instruction_text,
-            sampling=(
-                sampling
-                if capabilities.seed_control or capabilities.sampling_controls
-                else None
-            ),
+            sampling=sampling,
             execution_mode=(
-                qwen_execution_mode  # type: ignore[arg-type]
+                requested_execution_mode  # type: ignore[arg-type]
                 if capabilities.requires_gpu or capabilities.cpu_execution
                 else "default"
             ),
