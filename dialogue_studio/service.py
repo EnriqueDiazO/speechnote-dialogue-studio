@@ -40,9 +40,16 @@ from .pronunciation import (
 )
 from .pronunciation.import_export import record_rule_usage
 from .qwen_client import synthesize_qwen_text
-from .qwen_service import DEFAULT_GENERATION_OPTIONS
 from .speechnote import synthesize_text
 from .synthesis import SynthesisBusyError
+from .tts import (
+    ProviderErrorCode,
+    ProviderRegistry,
+    ProviderSynthesisError,
+    SamplingOptions,
+    SynthesisRequest,
+    create_provider_registry,
+)
 
 
 @dataclass(frozen=True)
@@ -334,14 +341,6 @@ def audio_input_fingerprint(
         return utterance.human_recording.normalized_sha256
     speaker = project.speaker(utterance.speaker_id)
     config = effective_tts_config(project, utterance)
-    provider_model = (
-        "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
-        if config.provider == "qwen"
-        else "net.mkiol.SpeechNote"
-    )
-    generation_options = dict(config.generation_options)
-    if config.provider == "qwen":
-        generation_options = {**DEFAULT_GENERATION_OPTIONS, **generation_options}
     pronunciation = pronunciation_result or effective_pronunciation_result(
         project,
         utterance,
@@ -357,11 +356,10 @@ def audio_input_fingerprint(
         "speaker_id": speaker.speaker_id,
         "speaker_name": speaker.name,
         "provider": config.provider,
-        "provider_model": provider_model,
         "voice_id": config.voice_id,
         "language": config.language,
         "instruction_text": config.instruction_text,
-        "generation_options": generation_options,
+        "generation_options": config.generation_options,
     }
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -523,8 +521,9 @@ def generate_utterance(
     utterance_id: str,
     controlled_root: Path,
     *,
-    synthesizer: Callable[..., None] = synthesize_text,
+    synthesizer: Callable[..., object] = synthesize_text,
     qwen_synthesizer: Callable[..., object] = synthesize_qwen_text,
+    provider_registry: ProviderRegistry | None = None,
     normalizer: Callable[..., AudioInfo] = normalize_audio,
     output_paths: GenerationPaths | None = None,
     global_rules: list[PronunciationRule] | tuple[PronunciationRule, ...] = (),
@@ -590,34 +589,57 @@ def generate_utterance(
     utterance.error_message = None
     utterance.updated_at = utc_now()
     try:
-        if tts.provider == "qwen":
-            generation_options = {
-                **DEFAULT_GENERATION_OPTIONS,
-                **tts.generation_options,
-            }
-            qwen_arguments = (
-                tts.voice_id,
-                effective_text,
-                tts.language,
-                generation_options,
-                paths.raw,
-            )
-            if qwen_execution_mode == "cpu":
-                qwen_synthesizer(
-                    *qwen_arguments,
-                    execution_mode="cpu",
-                    confirm_cpu_fallback=confirm_cpu_fallback,
+        registry = provider_registry
+        if registry is None:
+
+            def legacy_speechnote_adapter(
+                text: str,
+                output_path: Path,
+                root: Path,
+                *,
+                model_id: str,
+            ) -> object:
+                return synthesizer(
+                    model_id,
+                    text,
+                    output_path,
+                    root,
+                    probe=probe_audio,
                 )
-            else:
-                qwen_synthesizer(*qwen_arguments)
-        else:
-            synthesizer(
-                tts.voice_id,
-                effective_text,
-                paths.raw,
+
+            registry = create_provider_registry(
                 controlled_root,
-                probe=probe_audio,
+                speechnote_synthesizer=legacy_speechnote_adapter,
+                qwen_synthesizer=qwen_synthesizer,
             )
+        provider = registry.get(tts.provider)
+        capabilities = provider.get_capabilities()
+        selection_id = tts.voice_id.strip()
+        sampling = _sampling_options(tts.generation_options)
+        request = SynthesisRequest(
+            text=effective_text,
+            output_path=paths.raw,
+            model_id=selection_id if capabilities.model_selection else None,
+            voice_id=selection_id if capabilities.voice_selection else None,
+            language=tts.language if capabilities.language_selection else None,
+            instruction_text=tts.instruction_text,
+            sampling=(
+                sampling
+                if capabilities.seed_control or capabilities.sampling_controls
+                else None
+            ),
+            execution_mode=(
+                qwen_execution_mode  # type: ignore[arg-type]
+                if capabilities.requires_gpu or capabilities.cpu_execution
+                else "default"
+            ),
+            confirm_cpu_fallback=confirm_cpu_fallback,
+        )
+        result = provider.synthesize(request)
+        if not result.ok:
+            if result.error_code is ProviderErrorCode.PROVIDER_BUSY:
+                raise SynthesisBusyError(result.message or "El proveedor TTS está ocupado")
+            raise ProviderSynthesisError(result)
         info = normalizer(paths.raw, paths.normalized)
     except SynthesisBusyError:
         (
@@ -665,6 +687,36 @@ def generate_utterance(
     utterance.updated_at = utc_now()
     project.touch()
     return utterance
+
+
+def _sampling_options(values: dict[str, int | float]) -> SamplingOptions | None:
+    if not values:
+        return None
+    supported = {
+        "seed",
+        "max_new_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "repetition_penalty",
+    }
+    unknown = sorted(set(values) - supported)
+    if unknown:
+        raise ValueError("Opciones TTS desconocidas: " + ", ".join(unknown))
+    return SamplingOptions(
+        seed=int(values["seed"]) if "seed" in values else None,
+        max_new_tokens=(
+            int(values["max_new_tokens"]) if "max_new_tokens" in values else None
+        ),
+        temperature=(float(values["temperature"]) if "temperature" in values else None),
+        top_p=float(values["top_p"]) if "top_p" in values else None,
+        top_k=int(values["top_k"]) if "top_k" in values else None,
+        repetition_penalty=(
+            float(values["repetition_penalty"])
+            if "repetition_penalty" in values
+            else None
+        ),
+    )
 
 
 def prepare_generation_paths(

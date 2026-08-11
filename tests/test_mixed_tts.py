@@ -15,6 +15,7 @@ from dialogue_studio.service import (
     update_speaker_tts,
 )
 from dialogue_studio.synthesis import SynthesisBusyError
+from dialogue_studio.tts import ProviderErrorCode, ProviderSynthesisError
 
 
 def test_mixed_speechnote_and_qwen_segments_normalize_to_project_format(
@@ -218,7 +219,7 @@ def test_qwen_failure_is_recoverable_and_preserves_previous_audio(tmp_path: Path
     def fail(*_args, **_kwargs):
         raise QwenClientError("Fallo controlado", code="generation_failed")
 
-    with pytest.raises(QwenClientError, match="controlado"):
+    with pytest.raises(ProviderSynthesisError, match="controlado") as captured:
         generate_utterance(
             project,
             project_dir,
@@ -226,6 +227,9 @@ def test_qwen_failure_is_recoverable_and_preserves_previous_audio(tmp_path: Path
             tmp_path,
             qwen_synthesizer=fail,
         )
+    assert captured.value.result.provider_id == "qwen"
+    assert captured.value.result.error_code is ProviderErrorCode.SYNTHESIS_FAILED
+    assert captured.value.result.backend_error_code == "generation_failed"
     assert utterance.status == "error"
     assert utterance.audio_relative_path == "audio/normalized/old.wav"
     assert utterance.audio_fingerprint == "old-fingerprint"
