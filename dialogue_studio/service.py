@@ -8,6 +8,7 @@ import logging
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
+from enum import Enum
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -23,6 +24,7 @@ from .audio import (
 from .audio_cache import CacheEntry, TTSCache
 from .dialogue_script import DialogueSpeakerMapping, ParsedDialogueScript
 from .human_recordings import delete_human_recording
+from .lifecycle import UtteranceLifecycle, derive_utterance_lifecycle
 from .models import (
     RECOVERABLE_SYNTHESIS_MESSAGE,
     DialogueProject,
@@ -92,6 +94,77 @@ class DialogueImportResult:
     utterance_ids: tuple[str, ...]
     created_speaker_ids: tuple[str, ...]
     character_speaker_ids: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class PendingSynthesisSummary:
+    """Lifecycle counts used to select an automatic pending-synthesis batch."""
+
+    draft: int = 0
+    dirty: int = 0
+    ready: int = 0
+    human: int = 0
+    error: int = 0
+    missing: int = 0
+
+    @property
+    def pending(self) -> int:
+        return self.draft + self.dirty
+
+
+class BatchSynthesisStatus(str, Enum):
+    GENERATED = "generated"
+    CACHE_HIT = "cache_hit"
+    CURRENT_REUSE = "current_reuse"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class BatchSynthesisProgress:
+    """One small, UI-agnostic progress event from a sequential batch."""
+
+    index: int
+    total: int
+    utterance_id: str
+    speaker_id: str
+    speaker_name: str
+    status: BatchSynthesisStatus | None
+    error_code: str | None = None
+    error_message: str | None = None
+
+
+@dataclass(frozen=True)
+class BatchSynthesisItem:
+    utterance_id: str
+    speaker_id: str
+    order: int
+    initial_lifecycle: UtteranceLifecycle
+    status: BatchSynthesisStatus
+    provider_id: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+
+
+@dataclass(frozen=True)
+class BatchSynthesisResult:
+    """Structured outcome of one explicit Generate pending invocation."""
+
+    lifecycle: PendingSynthesisSummary
+    processed: int
+    generated: int
+    cache_hits: int
+    current_reuses: int
+    failed: int
+    items: tuple[BatchSynthesisItem, ...]
+
+    @property
+    def skipped(self) -> int:
+        return (
+            self.lifecycle.ready
+            + self.lifecycle.human
+            + self.lifecycle.error
+            + self.lifecycle.missing
+        )
 
 
 class VoiceResolutionError(ValueError):
@@ -1000,6 +1073,79 @@ def current_synthesis_identity(
     ).identity
 
 
+def current_utterance_lifecycle(
+    project: DialogueProject,
+    utterance: Utterance,
+    project_dir: Path | None,
+    provider_registry: ProviderRegistry,
+    *,
+    global_rules: list[PronunciationRule] | tuple[PronunciationRule, ...] = (),
+    pronunciation_engine: PronunciationEngine | None = None,
+    execution_mode: str = "default",
+    capabilities: ProviderCapabilities | None = None,
+    voice_resolver: VoiceResolver | None = None,
+) -> UtteranceLifecycle:
+    """Derive lifecycle, resolving synthesis identity only for a usable TTS artifact."""
+
+    lifecycle = derive_utterance_lifecycle(utterance, project_dir)
+    if lifecycle is not UtteranceLifecycle.DIRTY:
+        return lifecycle
+    provenance = utterance.synthesis_provenance
+    if provenance is None or utterance.sha256 != provenance.audio_sha256:
+        return lifecycle
+    try:
+        identity = current_synthesis_identity(
+            project,
+            utterance,
+            provider_registry,
+            global_rules=global_rules,
+            pronunciation_engine=pronunciation_engine,
+            execution_mode=execution_mode,
+            capabilities=capabilities,
+            voice_resolver=voice_resolver,
+        )
+    except Exception:
+        # An invalid current configuration makes an old artifact DIRTY. The real
+        # synthesis call will return the structured configuration/provider error.
+        return lifecycle
+    return derive_utterance_lifecycle(utterance, project_dir, identity.key)
+
+
+def pending_synthesis_summary(
+    project: DialogueProject,
+    project_dir: Path | None,
+    provider_registry: ProviderRegistry,
+    *,
+    global_rules: list[PronunciationRule] | tuple[PronunciationRule, ...] = (),
+    pronunciation_engine: PronunciationEngine | None = None,
+    execution_mode: str = "default",
+    voice_resolver: VoiceResolver | None = None,
+) -> PendingSynthesisSummary:
+    """Count derived states without performing synthesis."""
+
+    counts = {state: 0 for state in UtteranceLifecycle}
+    for utterance in project.utterances:
+        lifecycle = current_utterance_lifecycle(
+            project,
+            utterance,
+            project_dir,
+            provider_registry,
+            global_rules=global_rules,
+            pronunciation_engine=pronunciation_engine,
+            execution_mode=execution_mode,
+            voice_resolver=voice_resolver,
+        )
+        counts[lifecycle] += 1
+    return PendingSynthesisSummary(
+        draft=counts[UtteranceLifecycle.DRAFT],
+        dirty=counts[UtteranceLifecycle.DIRTY],
+        ready=counts[UtteranceLifecycle.READY],
+        human=counts[UtteranceLifecycle.HUMAN],
+        error=counts[UtteranceLifecycle.ERROR],
+        missing=counts[UtteranceLifecycle.MISSING],
+    )
+
+
 def _default_registry(
     controlled_root: Path,
     synthesizer: Callable[..., object],
@@ -1354,6 +1500,239 @@ def prepare_generation_paths(
     return GenerationPaths(
         raw=safe_write_path(controlled_root, raw.relative_to(controlled_root)),
         normalized=safe_write_path(controlled_root, normalized.relative_to(controlled_root)),
+    )
+
+
+def generate_pending_utterances(
+    project: DialogueProject,
+    project_dir: Path,
+    controlled_root: Path,
+    *,
+    synthesizer: Callable[..., object] = synthesize_text,
+    qwen_synthesizer: Callable[..., object] = synthesize_qwen_text,
+    provider_registry: ProviderRegistry | None = None,
+    normalizer: Callable[..., AudioInfo] = normalize_audio,
+    global_rules: list[PronunciationRule] | tuple[PronunciationRule, ...] = (),
+    pronunciation_engine: PronunciationEngine | None = None,
+    allow_pronunciation_fallback: bool | Callable[[Utterance], bool] = False,
+    execution_mode: str = "default",
+    qwen_execution_mode: str | None = None,
+    confirm_cpu_fallback: bool = False,
+    cache: TTSCache | None = None,
+    voice_resolver: VoiceResolver | None = None,
+    on_progress: Callable[[BatchSynthesisProgress], None] | None = None,
+    persist: Callable[[DialogueProject, Utterance], None] | None = None,
+    operation_runner: Callable[
+        [Utterance, GenerationPaths, Callable[[], Utterance]], Utterance
+    ]
+    | None = None,
+) -> BatchSynthesisResult:
+    """Generate the initial DRAFT/DIRTY set in dialogue order, one item at a time."""
+
+    registry = provider_registry or _default_registry(
+        controlled_root, synthesizer, qwen_synthesizer
+    )
+    active_cache = cache or TTSCache(controlled_root / "cache" / "tts")
+    evaluated = [
+        (
+            utterance.utterance_id,
+            current_utterance_lifecycle(
+                project,
+                utterance,
+                project_dir,
+                registry,
+                global_rules=global_rules,
+                pronunciation_engine=pronunciation_engine,
+                execution_mode=execution_mode,
+                voice_resolver=voice_resolver,
+            ),
+        )
+        for utterance in project.utterances
+    ]
+    counts = {state: 0 for state in UtteranceLifecycle}
+    for _, lifecycle in evaluated:
+        counts[lifecycle] += 1
+    summary = PendingSynthesisSummary(
+        draft=counts[UtteranceLifecycle.DRAFT],
+        dirty=counts[UtteranceLifecycle.DIRTY],
+        ready=counts[UtteranceLifecycle.READY],
+        human=counts[UtteranceLifecycle.HUMAN],
+        error=counts[UtteranceLifecycle.ERROR],
+        missing=counts[UtteranceLifecycle.MISSING],
+    )
+    selected = [
+        (utterance_id, lifecycle)
+        for utterance_id, lifecycle in evaluated
+        if lifecycle in {UtteranceLifecycle.DRAFT, UtteranceLifecycle.DIRTY}
+    ]
+    LOGGER.info(
+        "batch_start pending=%s draft=%s dirty=%s",
+        len(selected),
+        summary.draft,
+        summary.dirty,
+    )
+    items: list[BatchSynthesisItem] = []
+    generated = 0
+    cache_hits = 0
+    current_reuses = 0
+    failed = 0
+    total = len(selected)
+    try:
+        for index, (utterance_id, initial_lifecycle) in enumerate(selected, start=1):
+            utterance = next(
+                item
+                for item in project.utterances
+                if item.utterance_id == utterance_id
+            )
+            speaker = project.speaker(utterance.speaker_id)
+            start = BatchSynthesisProgress(
+                index,
+                total,
+                utterance_id,
+                speaker.speaker_id,
+                speaker.name,
+                None,
+            )
+            if on_progress is not None:
+                on_progress(start)
+            LOGGER.info(
+                "utterance_start utterance_id=%s speaker_id=%s",
+                utterance_id,
+                speaker.speaker_id,
+            )
+            try:
+                paths = prepare_generation_paths(project_dir, utterance, controlled_root)
+                fallback = (
+                    allow_pronunciation_fallback(utterance)
+                    if callable(allow_pronunciation_fallback)
+                    else allow_pronunciation_fallback
+                )
+
+                def generate_current(
+                    current_id: str = utterance_id,
+                    current_paths: GenerationPaths = paths,
+                    current_fallback: bool = fallback,
+                ) -> Utterance:
+                    return generate_utterance(
+                        project,
+                        project_dir,
+                        current_id,
+                        controlled_root,
+                        synthesizer=synthesizer,
+                        qwen_synthesizer=qwen_synthesizer,
+                        provider_registry=registry,
+                        normalizer=normalizer,
+                        output_paths=current_paths,
+                        global_rules=global_rules,
+                        pronunciation_engine=pronunciation_engine,
+                        allow_pronunciation_fallback=current_fallback,
+                        execution_mode=execution_mode,
+                        qwen_execution_mode=qwen_execution_mode,
+                        confirm_cpu_fallback=confirm_cpu_fallback,
+                        cache=active_cache,
+                        force_regenerate=False,
+                        voice_resolver=voice_resolver,
+                    )
+
+                completed = (
+                    operation_runner(utterance, paths, generate_current)
+                    if operation_runner is not None
+                    else generate_current()
+                )
+                attempt = completed.last_synthesis_attempt
+                cache_status = attempt.cache_status if attempt is not None else "miss"
+                provider_id = (
+                    completed.synthesis_provenance.provider_id
+                    if completed.synthesis_provenance is not None
+                    else completed.audio_source_kind
+                )
+                if cache_status == "hit":
+                    status = BatchSynthesisStatus.CACHE_HIT
+                    cache_hits += 1
+                    event_name = "utterance_cache_hit"
+                elif cache_status == "current":
+                    # Defensive accounting: initial READY items are never selected.
+                    status = BatchSynthesisStatus.CURRENT_REUSE
+                    current_reuses += 1
+                    event_name = "utterance_success"
+                else:
+                    status = BatchSynthesisStatus.GENERATED
+                    generated += 1
+                    event_name = "utterance_success"
+                item = BatchSynthesisItem(
+                    utterance_id,
+                    speaker.speaker_id,
+                    utterance.order,
+                    initial_lifecycle,
+                    status,
+                    provider_id,
+                )
+                LOGGER.info(
+                    "%s utterance_id=%s speaker_id=%s provider_id=%s",
+                    event_name,
+                    utterance_id,
+                    speaker.speaker_id,
+                    provider_id,
+                )
+            except Exception as exc:
+                failed += 1
+                attempt = utterance.last_synthesis_attempt
+                error_code = (
+                    attempt.error_code
+                    if attempt is not None and attempt.status == "error"
+                    else type(exc).__name__
+                )
+                item = BatchSynthesisItem(
+                    utterance_id,
+                    speaker.speaker_id,
+                    utterance.order,
+                    initial_lifecycle,
+                    BatchSynthesisStatus.FAILED,
+                    utterance.audio_source_kind,
+                    error_code,
+                    str(exc),
+                )
+                LOGGER.warning(
+                    "utterance_failure utterance_id=%s speaker_id=%s "
+                    "provider_id=%s error_code=%s",
+                    utterance_id,
+                    speaker.speaker_id,
+                    utterance.audio_source_kind,
+                    error_code,
+                )
+            finally:
+                if persist is not None:
+                    persist(project, utterance)
+            items.append(item)
+            if on_progress is not None:
+                on_progress(
+                    BatchSynthesisProgress(
+                        index,
+                        total,
+                        utterance_id,
+                        speaker.speaker_id,
+                        speaker.name,
+                        item.status,
+                        item.error_code,
+                        item.error_message,
+                    )
+                )
+    finally:
+        LOGGER.info(
+            "batch_end processed=%s generated=%s cache_hits=%s failed=%s",
+            len(items),
+            generated,
+            cache_hits,
+            failed,
+        )
+    return BatchSynthesisResult(
+        summary,
+        len(items),
+        generated,
+        cache_hits,
+        current_reuses,
+        failed,
+        tuple(items),
     )
 
 
