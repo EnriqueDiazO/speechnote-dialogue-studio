@@ -118,6 +118,11 @@ parte de la synthesis identity: dos perfiles con el mismo request efectivo compa
 estrategia actual usa bindings explícitos, sin heurísticas ni fallback silencioso, y deja un contrato
 estable para resolvers futuros. Consulta [docs/VOICE_PROFILES.md](docs/VOICE_PROFILES.md).
 
+También puede importar guiones de texto etiquetados por personaje, previsualizarlos y asociar cada
+personaje con un speaker existente o nuevo antes de agregar las intervenciones. La importación no
+selecciona voces ni sintetiza. Consulta
+[docs/DIALOGUE_SCRIPT_IMPORT.md](docs/DIALOGUE_SCRIPT_IMPORT.md).
+
 ## Speech Note provider
 
 Speech Note es el proveedor local recomendado. Dialogue Studio invoca la CLI de su Flatpak con una
