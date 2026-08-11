@@ -88,6 +88,19 @@ modelo al validar el runtime.
 No cierres Speech Note mientras una voz Piper está trabajando. Las síntesis se ejecutan de forma
 secuencial; nunca se lanzan dos a la vez, incluso al comparar varias voces Qwen.
 
+## Arquitectura de proveedores TTS
+
+La UI y el servicio de generación consumen `TTSProvider` mediante un registro explícito. El
+contrato común publica estado estructurado, capacidades, catálogos, `SynthesisRequest` y
+`SynthesisResult`. `SpeechNoteProvider` envuelve la integración Flatpak validada y `QwenProvider`
+envuelve el cliente/servicio aislado existente; ninguno reimplementa sus backends.
+
+Los controles generales aparecen según capacidades reales —modelo, voz, idioma, instrucción o
+sampling— y no por una rama fija de nombre de proveedor. No existe fallback silencioso: si el
+motor seleccionado falla, esa intervención falla y conserva su selección. Consulta el diseño, la
+matriz de capacidades y la guía para añadir motores en
+[docs/TTS_PROVIDERS.md](docs/TTS_PROVIDERS.md).
+
 ## Speech Note provider
 
 Speech Note es el proveedor local recomendado. Dialogue Studio invoca la CLI de su Flatpak con una

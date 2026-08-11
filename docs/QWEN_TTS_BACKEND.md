@@ -136,10 +136,11 @@ temperatura, uso, VRAM, procesos, Xid, worker, cola, modelo y tiempo inactivo.
 
 ## Audio y diálogos mixtos
 
-Una intervención resuelve primero personaje más override. Speech Note conserva su adaptador y
-Qwen recibe únicamente `text`, `speaker`, `language` y sampling. El servicio produce WAV PCM
-16-bit mono a 24000 Hz; el cliente vuelve a validarlo con ffprobe. El normalizador existente crea
-PCM 16-bit mono a 48000 Hz antes de actualizar duración, hash, huella y `ready`.
+Una intervención resuelve primero personaje más override. El registro entrega un
+`SynthesisRequest` común al proveedor seleccionado; `QwenProvider` lo traduce a `text`, `speaker`,
+`language` y sampling para el cliente existente. El servicio produce WAV PCM 16-bit mono a
+24000 Hz; el cliente vuelve a validarlo con ffprobe. El normalizador existente crea PCM 16-bit
+mono a 48000 Hz antes de actualizar duración, hash, huella y `ready`.
 
 El master sólo consume segmentos normalizados, por lo que puede mezclar Speech Note y Qwen sin
 una ruta especial. Un fallo conserva audios anteriores, deja la intervención regenerable y limpia

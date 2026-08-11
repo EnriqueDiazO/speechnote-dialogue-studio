@@ -46,6 +46,9 @@ proveedor no está instalado o no responde.
 Utterance
    │ texto hablado efectivo + model_id
    ▼
+SpeechNoteProvider → speechnote.py
+   │
+   ▼
 flatpak run net.mkiol.SpeechNote --action start-reading-text ...
    │ proceso externo, sin shell
    ▼
@@ -55,7 +58,9 @@ audio/raw/<orden>-<utterance-id>-<token>.wav
 audio/normalized/<orden>-<utterance-id>-<token>.wav
 ```
 
-Cada solicitud usa una ruta nueva con el UUID de la intervención y un token aleatorio. La CLI se
+El servicio entrega un `SynthesisRequest` común y recibe un `SynthesisResult`; el provider adapta
+ambos tipos sin duplicar la integración validada. Cada solicitud usa una ruta nueva con el UUID de
+la intervención y un token aleatorio. La CLI se
 invoca con una lista de argumentos y nunca con `shell=True`; comillas, apóstrofes y metacaracteres
 del texto no se interpretan como comandos. Sólo una síntesis real se ejecuta a la vez.
 
@@ -81,8 +86,8 @@ archivos internos del Flatpak.
 
 ## Solución de problemas
 
-**No disponible aunque está instalado.** Abre Speech Note y pulsa **Actualizar voces de Speech
-Note**. Comprueba también `flatpak ps --columns=application`.
+**No disponible aunque está instalado.** Abre Speech Note y pulsa **Actualizar proveedores TTS**.
+Comprueba también `flatpak ps --columns=application`.
 
 **Invocación externa deshabilitada.** Activa el permiso correspondiente en Ajustes de Speech Note.
 Dialogue Studio no cambia esa preferencia automáticamente.

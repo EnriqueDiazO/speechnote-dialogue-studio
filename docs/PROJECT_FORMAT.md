@@ -23,7 +23,7 @@ Cada perfil de hablante contiene `speaker_id`, `name`, `model_id`, `model_label`
 `enabled`. `model_id` y `model_label` se conservan para lectores antiguos. El campo opcional `tts`
 es la configuración vigente:
 
-- `provider`: `speechnote` o `qwen`;
+- `provider`: ID estable del proveedor; los integrados son `speechnote` y `qwen`;
 - `voice_id`, `voice_label`;
 - `language`;
 - `generation_options`: sólo sampling numérico soportado;
@@ -49,7 +49,8 @@ aplicadas y warnings. La huella SHA-256 identifica texto escrito, texto hablado,
 override, personaje, proveedor, modelo, voz, idioma, instrucción y opciones efectivas. Los estados
 válidos son `draft`, `generating`, `ready`, `error` y `stale`.
 
-Desde la versión 2, `audio_source_kind` distingue `speechnote`, `qwen` y `human_recording`. Una
+Desde la versión 2, `audio_source_kind` distingue el ID estable del proveedor TTS efectivo y
+`human_recording`. Los valores integrados son `speechnote` y `qwen`. Una
 intervención puede conservar `human_recording` con nombre visible, rutas relativas del original y
 del WAV normalizado, tipos y parámetros de audio, tamaños, hashes, duración y fecha de importación.
 Las rutas humanas se limitan a `audio/human/original/` y `audio/human/normalized/`; nunca pueden
