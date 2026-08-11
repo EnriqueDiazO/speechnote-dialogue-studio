@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import unicodedata
@@ -75,10 +76,17 @@ def safe_write_path(root: Path, relative: str | Path) -> Path:
 @dataclass(frozen=True)
 class AppPaths:
     music_dir: Path
+    cache_home: Path | None = None
 
     @classmethod
     def discover(cls) -> AppPaths:
-        return cls(resolve_music_dir())
+        configured = os.environ.get("XDG_CACHE_HOME")
+        cache_home = (
+            Path(configured).expanduser().resolve()
+            if configured
+            else Path.home() / ".cache"
+        )
+        return cls(resolve_music_dir(), cache_home)
 
     @property
     def root(self) -> Path:
@@ -97,6 +105,16 @@ class AppPaths:
         return self.root / "config"
 
     @property
+    def cache(self) -> Path:
+        if self.cache_home is None:
+            return self.root / "cache"
+        return self.cache_home / "speechnote-dialogue-studio"
+
+    @property
+    def tts_cache(self) -> Path:
+        return self.cache / "tts"
+
+    @property
     def pronunciation_dictionary(self) -> Path:
         return self.config / "pronunciation-dictionary.json"
 
@@ -109,7 +127,13 @@ class AppPaths:
         return self.config / "qwen-gpu-safety-policy.json"
 
     def ensure(self) -> None:
-        for directory in (self.root, self.projects, self.temporary, self.config):
+        for directory in (
+            self.root,
+            self.projects,
+            self.temporary,
+            self.config,
+            self.tts_cache,
+        ):
             if directory.is_symlink():
                 raise ValueError(f"No se permite un enlace simbólico: {directory}")
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
