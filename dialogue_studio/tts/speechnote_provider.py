@@ -89,6 +89,14 @@ class SpeechNoteProvider:
     def get_capabilities(self, model_id: str | None = None) -> ProviderCapabilities:
         return ProviderCapabilities(model_selection=True, requires_gpu=False)
 
+    def get_identity_options(self, request: SynthesisRequest) -> dict[str, str]:
+        """Stable adapter fingerprint; runtime discovery is deliberately not required."""
+
+        return {
+            "adapter": "speech-note-flatpak-cli",
+            "adapter_version": "1",
+        }
+
     def list_models(self) -> tuple[TTSModelInfo, ...]:
         try:
             models = self._model_lister()

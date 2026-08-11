@@ -143,6 +143,22 @@ class QwenProvider:
             requires_gpu=True,
         )
 
+    def get_identity_options(self, request: SynthesisRequest) -> dict[str, object]:
+        """Contribute only stable values known without starting or loading the worker."""
+
+        generation_options = dict(DEFAULT_GENERATION_OPTIONS)
+        if request.sampling is not None:
+            generation_options.update(request.sampling.to_dict())
+        return {
+            "adapter": "isolated-qwen-worker",
+            "adapter_version": "1",
+            "fixed_model_id": DEFAULT_MODEL,
+            "generation_options": generation_options,
+        }
+
+    def get_effective_model_id(self, request: SynthesisRequest) -> str:
+        return DEFAULT_MODEL
+
     def get_backend_diagnostic(self) -> dict[str, Any] | None:
         try:
             self.backend_diagnostic = self._client_instance().diagnostic()
