@@ -18,11 +18,11 @@ from uuid import uuid4
 
 from .audio import AudioInfo, normalize_audio, probe_audio, probe_wave, sha256_file
 from .models import (
-    AUDIO_SOURCE_KINDS,
     DialogueProject,
     HumanRecording,
     Utterance,
     UtteranceTTSOverride,
+    is_valid_audio_source_kind,
     utc_now,
 )
 from .paths import safe_write_path
@@ -441,7 +441,7 @@ def set_utterance_audio_source(
 ) -> Utterance:
     """Switch source explicitly while preserving a human recording by default."""
 
-    if source_kind not in AUDIO_SOURCE_KINDS:
+    if not is_valid_audio_source_kind(source_kind):
         raise HumanRecordingError(f"Origen de audio desconocido: {source_kind}")
     utterance = _utterance(project, utterance_id)
     previous_kind = utterance.audio_source_kind

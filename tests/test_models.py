@@ -69,6 +69,27 @@ def test_future_schema_is_rejected_clearly() -> None:
         DialogueProject.from_dict(data)
 
 
+def test_stable_future_provider_id_round_trips_without_schema_change() -> None:
+    project = DialogueProject.new()
+    project.speakers[0].tts_config.provider = "future_local"
+    project.utterances[0].audio_source_kind = "future_local"
+
+    loaded = DialogueProject.from_dict(project.to_dict())
+    loaded.validate()
+
+    assert loaded.schema_version == project.schema_version
+    assert loaded.speakers[0].tts_config.provider == "future_local"
+    assert loaded.utterances[0].audio_source_kind == "future_local"
+
+
+@pytest.mark.parametrize("provider_id", ["", "Future", "bad id", "../qwen"])
+def test_invalid_provider_ids_remain_fail_closed(provider_id: str) -> None:
+    config = SpeakerTTSConfig(provider=provider_id)
+
+    with pytest.raises(ValueError, match="no válido"):
+        config.validate()
+
+
 @pytest.mark.parametrize("path", ["/home/user/audio.wav", "../audio.wav", "audio\\x.wav"])
 def test_non_portable_audio_paths_are_rejected(path: str) -> None:
     project = DialogueProject.new()

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
-from typing import Any, Literal
+from typing import Any
 from uuid import UUID, uuid4
 
 from .pronunciation import PronunciationProfile, PronunciationRule
@@ -15,10 +16,20 @@ UTTERANCE_STATES = {"draft", "generating", "ready", "error", "stale"}
 RECOVERABLE_SYNTHESIS_MESSAGE = (
     "La síntesis anterior no terminó. Puedes editar o regenerar esta intervención."
 )
-TTSProvider = Literal["speechnote", "qwen"]
+# These remain the built-in choices, while persistence accepts any stable registry ID.
+TTSProvider = str
 TTS_PROVIDERS = {"speechnote", "qwen"}
-AudioSourceKind = Literal["speechnote", "qwen", "human_recording"]
+AudioSourceKind = str
 AUDIO_SOURCE_KINDS = {"speechnote", "qwen", "human_recording"}
+PROVIDER_ID_PATTERN = re.compile(r"[a-z][a-z0-9_-]*")
+
+
+def is_valid_provider_id(provider_id: str) -> bool:
+    return bool(PROVIDER_ID_PATTERN.fullmatch(provider_id))
+
+
+def is_valid_audio_source_kind(source_kind: str) -> bool:
+    return source_kind == "human_recording" or is_valid_provider_id(source_kind)
 
 
 @dataclass
@@ -51,7 +62,7 @@ class SpeakerTTSConfig:
                 voice_label=legacy_voice_label,
             )
         return cls(
-            provider=str(data.get("provider", "speechnote")),  # type: ignore[arg-type]
+            provider=str(data.get("provider", "speechnote")),
             voice_id=str(data.get("voice_id", legacy_voice_id)),
             voice_label=str(data.get("voice_label", legacy_voice_label)),
             language=str(data.get("language", "auto")),
@@ -62,8 +73,8 @@ class SpeakerTTSConfig:
         )
 
     def validate(self) -> None:
-        if self.provider not in TTS_PROVIDERS:
-            raise ValueError(f"Proveedor TTS desconocido: {self.provider}")
+        if not is_valid_provider_id(self.provider):
+            raise ValueError(f"Identificador de proveedor TTS no válido: {self.provider}")
         if not self.language.strip():
             raise ValueError("La configuración TTS necesita un idioma")
         for name, value in self.generation_options.items():
@@ -86,7 +97,7 @@ class UtteranceTTSOverride:
         if not isinstance(data, dict):
             return None
         override = cls(
-            provider=(str(data["provider"]) if data.get("provider") else None),  # type: ignore[arg-type]
+            provider=(str(data["provider"]) if data.get("provider") else None),
             voice_id=(str(data["voice_id"]) if data.get("voice_id") else None),
             language=(str(data["language"]) if data.get("language") else None),
             generation_options=dict(data.get("generation_options", {})),
@@ -109,8 +120,8 @@ class UtteranceTTSOverride:
         )
 
     def validate(self) -> None:
-        if self.provider is not None and self.provider not in TTS_PROVIDERS:
-            raise ValueError(f"Proveedor TTS desconocido: {self.provider}")
+        if self.provider is not None and not is_valid_provider_id(self.provider):
+            raise ValueError(f"Identificador de proveedor TTS no válido: {self.provider}")
         if self.voice_id is not None and not self.voice_id.strip():
             raise ValueError("El override de voz no puede estar vacío")
         if self.language is not None and not self.language.strip():
@@ -352,7 +363,7 @@ class Utterance:
         if self.duration_seconds is not None and self.duration_seconds < 0:
             raise ValueError("La duración no puede ser negativa")
         validate_relative_path(self.audio_relative_path)
-        if self.audio_source_kind not in AUDIO_SOURCE_KINDS:
+        if not is_valid_audio_source_kind(self.audio_source_kind):
             raise ValueError(f"Origen de audio desconocido: {self.audio_source_kind}")
         if self.human_recording is not None:
             self.human_recording.validate()
