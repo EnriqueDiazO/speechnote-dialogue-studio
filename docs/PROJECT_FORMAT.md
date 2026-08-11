@@ -1,6 +1,6 @@
 # Formato de proyecto
 
-SpeechNote Dialogue Studio usa `schema_version: 2`. El archivo `project.json` está serializado en
+SpeechNote Dialogue Studio usa `schema_version: 3`. El archivo `project.json` está serializado en
 UTF-8, con claves ordenadas e indentación de dos espacios. Un lector debe rechazar versiones
 futuras que no entienda y puede ignorar campos opcionales conocidos ausentes.
 
@@ -34,20 +34,27 @@ Un proyecto antiguo sin `tts` se interpreta en memoria como `provider: speechnot
 `model_id` como voz. Abrirlo no reescribe el archivo; los campos nuevos aparecen sólo cuando el
 usuario guarda explícitamente.
 
-Los proyectos con `schema_version: 1` se migran en memoria al abrirlos. El origen de audio de cada
+Los proyectos con `schema_version: 1` o `2` se migran en memoria al abrirlos. El origen de audio de cada
 intervención se deriva de su proveedor TTS efectivo y el archivo original no se reescribe hasta
 que el usuario guarda explícitamente.
 
 Cada intervención contiene `utterance_id`, `order`, `speaker_id`, `text` y su alias portable
 `written_text`,
 `audio_relative_path`, `duration_seconds`, `sha256`, `status`, `error_message`, `created_at` y
-`updated_at`. Puede contener `tts_override` y `audio_fingerprint`. El override admite proveedor,
+`updated_at`. Puede contener `tts_override` y el alias legacy `audio_fingerprint`. El override admite proveedor,
 voz, idioma, opciones de sampling e instrucción futura; sólo se guardan sus diferencias duraderas.
 También puede contener `use_pronunciation_engine`, `manual_spoken_text_override`,
 `utterance_rules`, `spoken_text`, hashes escrito/hablado/de reglas, versión del motor, reglas
-aplicadas y warnings. La huella SHA-256 identifica texto escrito, texto hablado, perfil, reglas,
-override, personaje, proveedor, modelo, voz, idioma, instrucción y opciones efectivas. Los estados
-válidos son `draft`, `generating`, `ready`, `error` y `stale`.
+aplicadas y warnings. Los estados persistidos compatibles son `draft`, `generating`, `ready`,
+`error` y `stale`, pero el lifecycle público se deriva de artefacto, provenance, identidad actual y
+último intento.
+
+Desde la versión 3, `synthesis_provenance` describe una toma TTS normalizada: fuente synthesized,
+proveedor/modelo/voz/idioma, parámetros enviados, opciones estables del adapter, hash del texto TTS
+efectivo, synthesis key, timestamp, hash y formato del audio. `last_synthesis_attempt` guarda por
+separado éxito/error, timestamp, key, resultado de caché y error sin stack trace ni texto completo.
+Un WAV TTS v1/v2 sin provenance se conserva, pero migra como `stale`/`DIRTY`; nunca se sintetiza al
+abrir. Las reglas completas están en [SYNTHESIS_LIFECYCLE.md](SYNTHESIS_LIFECYCLE.md).
 
 Desde la versión 2, `audio_source_kind` distingue el ID estable del proveedor TTS efectivo y
 `human_recording`. Los valores integrados son `speechnote` y `qwen`. Una
@@ -61,7 +68,7 @@ ejecución. Al guardar, se serializa como `stale` recuperable; identificadores c
 `active_synthesis_id`, `generation_in_progress`, tokens de sesión y locks nunca forman parte de
 `project.json`.
 
-Cambiar cualquier entrada de la huella marca el audio `stale` sin borrar su toma anterior.
+Cambiar cualquier entrada de la synthesis identity marca el audio `stale` sin borrar su toma anterior.
 `audio_relative_path` siempre usa una ruta POSIX relativa al directorio del proyecto, por ejemplo:
 
 ```text

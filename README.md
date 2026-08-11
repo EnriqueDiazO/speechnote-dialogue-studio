@@ -75,7 +75,9 @@ modelo al validar el runtime.
    **Añadir intervención** conserva el flujo de agregar al final.
 5. Pulsa **Generar** en una tarjeta o **Generar pendientes**. Speech Note y Qwen reciben el mismo
    texto hablado efectivo. Editar el texto, el perfil, una regla aplicable, el hablante o su
-   voz marca el audio como desactualizado, pero conserva la toma anterior.
+   voz marca el audio como desactualizado, pero conserva la toma anterior. Una petición idéntica
+   reutiliza primero su toma vigente y después el caché local; **Forzar regeneración** omite esa
+   lectura cuando se necesita otra realización.
 6. En cada tarjeta lista, **Crear WAV** descarga sólo esa intervención. **Crear MP3** prepara la
    conversión individual con FFmpeg y muestra su descarga sin volver a sintetizar.
 7. Cuando todas estén listas, pulsa **Construir diálogo**. El master usa PCM de 16 bits,
@@ -100,6 +102,12 @@ sampling— y no por una rama fija de nombre de proveedor. No existe fallback si
 motor seleccionado falla, esa intervención falla y conserva su selección. Consulta el diseño, la
 matriz de capacidades y la guía para añadir motores en
 [docs/TTS_PROVIDERS.md](docs/TTS_PROVIDERS.md).
+
+Cada toma TTS guarda provenance estructurada y una identidad SHA-256 del request efectivo —incluido
+el texto resultante de pronunciación—. Las tarjetas derivan `DRAFT`, `DIRTY`, `READY`, `ERROR`,
+`HUMAN` o `MISSING`; un WAV no se considera vigente sólo por existir. Síntesis idénticas entre
+proyectos o intervenciones reutilizan un caché content-addressable de WAV normalizado sin convertirlo
+en almacenamiento primario. Consulta [docs/SYNTHESIS_LIFECYCLE.md](docs/SYNTHESIS_LIFECYCLE.md).
 
 ## Speech Note provider
 
@@ -149,6 +157,10 @@ reemplaza de forma segura los JSON del proyecto que el usuario ya abrió o creó
 Al pulsar **Guardar proyecto**, la carpeta adopta el slug del título más el identificador corto
 estable. Cambiar el título no cambia el ID ni renombra la carpeta mientras se está escribiendo.
 
+El caché TTS vive fuera de los proyectos en
+`$XDG_CACHE_HOME/speechnote-dialogue-studio/tts` (o `~/.cache/...`). Puede eliminarse por completo
+sin invalidar los WAV que cada proyecto ya conserva y nunca se incorpora al ZIP portable.
+
 Consulta [docs/PROJECT_FORMAT.md](docs/PROJECT_FORMAT.md) para el esquema portable y el contenido
 del ZIP, y [docs/PRONUNCIATION_DICTIONARY.md](docs/PRONUNCIATION_DICTIONARY.md) para reglas,
 ecuaciones, perfiles, precedencia, importación y solución de problemas. El corpus de lecturas
@@ -186,7 +198,8 @@ Una síntesis activa se coordina únicamente en memoria y nunca se guarda como l
 Si Streamlit o Speech Note se interrumpen, al volver a abrir el proyecto aparecerá **Recuperar
 síntesis interrumpida** sólo cuando exista una inconsistencia. La recuperación:
 
-- adopta como `ready` un WAV válido que corresponde a la intervención;
+- adopta como `ready` sólo un WAV válido cuyo hash coincide con provenance verificable;
+- conserva como `stale` un WAV legacy válido sin provenance;
 - marca como `stale` una salida ausente para permitir regenerarla;
 - conserva una salida inválida bajo `audio/recovery/` con sufijo `.partial`;
 - no borra tomas válidas, texto, hablantes ni orden.
