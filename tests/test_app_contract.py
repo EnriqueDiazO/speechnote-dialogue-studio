@@ -438,7 +438,9 @@ def test_ready_audio_plays_then_text_edit_marks_it_stale(
     app.run()
 
     assert any(expander.label == "Escuchar" for expander in app.expander)
-    assert not _button(app, "Construir diálogo").disabled
+    # A legacy-looking WAV without synthesis provenance is playable as a preview,
+    # but cannot be treated as current dialogue audio.
+    assert _button(app, "Construir diálogo").disabled
     srt_download = _keyed(app.download_button, "export-srt-subtitles")
     assert not srt_download.disabled
     assert srt_download.label == "📄 Exportar subtítulos SRT"
@@ -448,7 +450,7 @@ def test_ready_audio_plays_then_text_edit_marks_it_stale(
     ).run()
     assert app.session_state.project.utterances[0].status == "stale"
     assert not _keyed(app.text_area, f"utterance-text-{utterance.utterance_id}").disabled
-    assert not any(expander.label == "Escuchar" for expander in app.expander)
+    assert any(expander.label == "Escuchar" for expander in app.expander)
     assert _button(app, "Construir diálogo").disabled
     assert _keyed(app.download_button, "export-srt-subtitles").disabled
     regenerate = _keyed(app.button, f"generate-{utterance.utterance_id}")
@@ -505,7 +507,7 @@ def test_manual_recovery_removes_persisted_busy_message(
     assert _button(app, "Recuperar síntesis interrumpida")
     assert not any("ya hay una síntesis" in item.value.lower() for item in app.error)
     _button(app, "Recuperar síntesis interrumpida").click().run()
-    assert app.session_state.project.utterances[0].status == "ready"
+    assert app.session_state.project.utterances[0].status == "stale"
     assert not [
         button for button in app.button if button.label == "Recuperar síntesis interrumpida"
     ]
@@ -789,9 +791,11 @@ def test_generation_service_calls_synthesizer_once_and_keeps_old_preview_on_fail
             tmp_path,
             synthesizer=broken_synth,
             normalizer=fake_normalize,
+            force_regenerate=True,
         )
-    assert utterance.status == "error"
+    assert utterance.status == "ready"
     assert utterance.audio_relative_path == old_path
+    assert utterance.last_synthesis_attempt.status == "error"
 
 
 def test_busy_error_does_not_overwrite_a_ready_utterance(make_wav, tmp_path: Path) -> None:
@@ -822,10 +826,11 @@ def test_busy_error_does_not_overwrite_a_ready_utterance(make_wav, tmp_path: Pat
             tmp_path,
             synthesizer=busy,
         )
-    assert utterance.status == "ready"
+    assert utterance.status == "stale"
     assert utterance.audio_relative_path.endswith(".wav")
     assert utterance.duration_seconds == 0.1
     assert utterance.sha256 == "old-hash"
+    assert utterance.last_synthesis_attempt.status == "error"
 
 
 def test_qwen_character_menu_exposes_real_capabilities_without_expression_controls(

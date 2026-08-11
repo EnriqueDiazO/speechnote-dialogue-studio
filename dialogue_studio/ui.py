@@ -14,6 +14,7 @@ import streamlit as st
 
 from . import __version__
 from .audio import export_mp3, has_ffmpeg, probe_audio, probe_wave, sha256_file
+from .audio_cache import TTSCache
 from .export import (
     export_project_zip,
     individual_export_filename,
@@ -31,6 +32,10 @@ from .human_recordings import (
     import_human_recording_bytes,
     reuse_human_recording,
     set_utterance_audio_source,
+)
+from .lifecycle import (
+    UtteranceLifecycle,
+    derive_utterance_lifecycle,
 )
 from .models import (
     DialogueProject,
@@ -64,6 +69,7 @@ from .service import (
     add_speaker,
     add_utterance,
     build_master,
+    current_synthesis_identity,
     delete_utterance,
     duplicate_utterance,
     generate_utterance,
@@ -94,6 +100,7 @@ from .synthesis import (
 from .tts import (
     ProviderCapabilities,
     ProviderErrorCode,
+    ProviderRegistry,
     ProviderState,
     ProviderStatus,
     ProviderSynthesisError,
@@ -115,11 +122,12 @@ COLORS = {
     "clay": "#C58E72",
 }
 STATUS_LABELS = {
-    "draft": "Borrador",
-    "generating": "Sintetizando",
-    "ready": "Listo",
-    "error": "Error",
-    "stale": "Desactualizado",
+    UtteranceLifecycle.DRAFT: "○ DRAFT",
+    UtteranceLifecycle.DIRTY: "● DIRTY",
+    UtteranceLifecycle.READY: "● READY",
+    UtteranceLifecycle.ERROR: "⚠ ERROR",
+    UtteranceLifecycle.HUMAN: "● HUMAN",
+    UtteranceLifecycle.MISSING: "⚠ MISSING",
 }
 HUMAN_RECORDING_LABEL = "Grabación humana"
 
@@ -496,7 +504,7 @@ def _safe_audio(project_dir: Path, relative: str | None) -> Path | None:
 
 
 def _valid_ready_audio(project_dir: Path | None, utterance: Utterance) -> Path | None:
-    if project_dir is None or utterance.status != "ready":
+    if project_dir is None:
         return None
     candidate = _safe_audio(project_dir, utterance.audio_relative_path)
     if candidate is None:
@@ -511,6 +519,37 @@ def _valid_ready_audio(project_dir: Path | None, utterance: Utterance) -> Path |
     except (OSError, RuntimeError, ValueError):
         return None
     return candidate
+
+
+def _derived_lifecycle(
+    project: DialogueProject,
+    utterance: Utterance,
+    project_dir: Path | None,
+    diagnostics: dict[str, object],
+    registry: ProviderRegistry,
+) -> UtteranceLifecycle:
+    if utterance.audio_source_kind == "human_recording":
+        return derive_utterance_lifecycle(utterance, project_dir)
+    current_key: str | None = None
+    try:
+        provider_id = effective_tts_config(project, utterance).provider
+        detail = _provider_diagnostics(diagnostics).get(provider_id)
+        identity = current_synthesis_identity(
+            project,
+            utterance,
+            registry,
+            global_rules=st.session_state.global_pronunciation_rules,
+            execution_mode=(
+                "cpu"
+                if st.session_state.get("qwen_cpu_emergency_confirmed")
+                else "cuda"
+            ),
+            capabilities=detail.capabilities if detail is not None else None,
+        )
+        current_key = identity.key
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return derive_utterance_lifecycle(utterance, project_dir, current_key)
 
 
 def _utterance_capabilities(
@@ -574,7 +613,18 @@ def _project_capabilities(
                 preflight_allowed and (confirmed or not confirmation_required)
             )
     playable = [
-        _valid_ready_audio(project_dir, utterance) is not None for utterance in project.utterances
+        _valid_ready_audio(project_dir, utterance) is not None
+        and (
+            (
+                utterance.audio_source_kind == "human_recording"
+                and utterance.human_recording is not None
+            )
+            or (
+                utterance.status == "ready"
+                and utterance.synthesis_provenance is not None
+            )
+        )
+        for utterance in project.utterances
     ]
     return ProjectCapabilities(
         can_edit_project=True,
@@ -1124,11 +1174,13 @@ def _render_recovery(
     )
     proposed_labels = {
         "mark_ready": "Recuperar WAV válido como listo",
+        "mark_stale_preserve": "Conservar WAV sin provenance como desactualizado",
         "mark_stale": "Marcar como pendiente de regeneración",
         "preserve_partial": "Conservar como .partial y marcar pendiente",
     }
     audio_labels = {
         "valid": "válido",
+        "valid_unverified": "válido sin provenance verificable",
         "missing": "ausente",
         "invalid": "inválido",
         "mismatched": "no corresponde a la intervención",
@@ -1934,6 +1986,8 @@ def _run_generation(
     store: ProjectStore,
     paths: AppPaths,
     utterance_ids: list[str],
+    *,
+    force_regenerate_ids: set[str] | None = None,
 ) -> None:
     active = GLOBAL_SYNTHESIS_COORDINATOR.active
     if active is not None:
@@ -1948,6 +2002,7 @@ def _run_generation(
     progress = st.progress(0, text="Preparando síntesis…")
     failures = 0
     provider_registry = create_provider_registry(paths.root)
+    forced = force_regenerate_ids or set()
     try:
         total = len(utterance_ids)
         for index, utterance_id in enumerate(utterance_ids, start=1):
@@ -2013,6 +2068,8 @@ def _run_generation(
                         confirm_cpu_fallback=bool(
                             st.session_state.get("qwen_cpu_emergency_confirmed")
                         ),
+                        cache=TTSCache(paths.tts_cache),
+                        force_regenerate=current_id in forced,
                     ),
                 )
                 if st.session_state.global_pronunciation_rules:
@@ -2046,8 +2103,16 @@ def _generate_one(
     store: ProjectStore,
     paths: AppPaths,
     utterance_id: str,
+    *,
+    force_regenerate: bool = False,
 ) -> None:
-    _run_generation(project, store, paths, [utterance_id])
+    _run_generation(
+        project,
+        store,
+        paths,
+        [utterance_id],
+        force_regenerate_ids={utterance_id} if force_regenerate else None,
+    )
 
 
 def _render_utterance_tts_override(
@@ -2542,7 +2607,15 @@ def _render_utterances(
     speaker_ids = [speaker.speaker_id for speaker in project.speakers]
     speaker_names = {speaker.speaker_id: speaker.name for speaker in project.speakers}
     directory = Path(st.session_state.project_dir) if st.session_state.project_dir else None
+    identity_registry = create_provider_registry(paths.root)
     for index, utterance in enumerate(list(project.utterances)):
+        lifecycle = _derived_lifecycle(
+            project,
+            utterance,
+            directory,
+            diagnostics,
+            identity_registry,
+        )
         utterance_capabilities, audio = _utterance_capabilities(
             project, utterance, directory, capabilities
         )
@@ -2553,7 +2626,7 @@ def _render_utterances(
                 f'<div class="speaker-rule" style="background:{color}"></div>'
                 '<div class="utterance-head">'
                 f'<span class="utterance-number">Intervención {utterance.order:02d}</span>'
-                f'<span class="status-chip">{STATUS_LABELS[utterance.status]}</span></div>',
+                f'<span class="status-chip">{STATUS_LABELS[lifecycle]}</span></div>',
                 unsafe_allow_html=True,
             )
             selected_speaker = st.selectbox(
@@ -2614,8 +2687,29 @@ def _render_utterances(
                 )
             if capabilities.active_utterance_id == utterance.utterance_id:
                 st.info(f"Sintetizando intervención {utterance.order:02d}…")
-            elif utterance.status in {"error", "stale"}:
-                st.warning(RECOVERABLE_MESSAGE)
+            elif lifecycle in {
+                UtteranceLifecycle.DIRTY,
+                UtteranceLifecycle.ERROR,
+                UtteranceLifecycle.MISSING,
+            }:
+                message = (
+                    utterance.last_synthesis_attempt.error_message
+                    if utterance.last_synthesis_attempt is not None
+                    and utterance.last_synthesis_attempt.status == "error"
+                    else RECOVERABLE_MESSAGE
+                )
+                st.warning(message)
+            elif (
+                utterance.last_synthesis_attempt is not None
+                and utterance.last_synthesis_attempt.status == "error"
+            ):
+                st.warning(utterance.last_synthesis_attempt.error_message or RECOVERABLE_MESSAGE)
+            if (
+                utterance.last_synthesis_attempt is not None
+                and utterance.last_synthesis_attempt.status == "success"
+                and utterance.last_synthesis_attempt.cache_status == "hit"
+            ):
+                st.caption("Reutilizado desde caché")
             utterance_capabilities, audio = _utterance_capabilities(
                 project, utterance, directory, capabilities
             )
@@ -2624,8 +2718,15 @@ def _render_utterances(
                     st.audio(str(audio), format="audio/wav")
             actions = st.columns([1.25, 1, 1, 0.5, 0.5, 0.9, 0.9])
             generate_label = (
-                "Regenerar"
-                if utterance.audio_relative_path or utterance.status in {"ready", "stale", "error"}
+                "Forzar regeneración"
+                if lifecycle is UtteranceLifecycle.READY
+                else "Regenerar"
+                if lifecycle
+                in {
+                    UtteranceLifecycle.DIRTY,
+                    UtteranceLifecycle.ERROR,
+                    UtteranceLifecycle.MISSING,
+                }
                 else "Generar"
             )
             if actions[0].button(
@@ -2634,7 +2735,13 @@ def _render_utterances(
                 type="primary",
                 disabled=not utterance_capabilities.can_synthesize,
             ):
-                _generate_one(project, store, paths, utterance.utterance_id)
+                _generate_one(
+                    project,
+                    store,
+                    paths,
+                    utterance.utterance_id,
+                    force_regenerate=lifecycle is UtteranceLifecycle.READY,
+                )
                 st.rerun()
             _render_individual_exports(
                 actions[1],
