@@ -57,6 +57,16 @@ from .tts import (
     TTSProvider,
     create_provider_registry,
 )
+from .voice_profiles import VoiceBinding, VoiceProfile
+from .voice_resolver import (
+    ExplicitVoiceResolver,
+    VoiceResolution,
+    VoiceResolutionContext,
+    VoiceResolutionSource,
+    VoiceResolutionStatus,
+    VoiceResolver,
+    validate_voice_binding,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -73,6 +83,110 @@ class EffectiveSynthesisPlan:
     request: SynthesisRequest
     identity: SynthesisIdentity
     pronunciation: PronunciationResult
+    voice_resolution: VoiceResolution
+
+
+class VoiceResolutionError(ValueError):
+    """The selected profile or binding cannot produce an executable request."""
+
+
+def _legacy_voice_binding(
+    config: SpeakerTTSConfig,
+    capabilities: ProviderCapabilities,
+) -> VoiceBinding:
+    selection_id = config.voice_id.strip() or None
+    return VoiceBinding(
+        provider_id=config.provider,
+        model_id=selection_id if capabilities.model_selection else None,
+        voice_id=selection_id if capabilities.voice_selection else None,
+        language=config.language if capabilities.language_selection else None,
+        instruction_text=(
+            config.instruction_text if capabilities.instruct_control else None
+        ),
+        sampling=_sampling_options(config.generation_options),
+    )
+
+
+def _apply_tts_override_to_binding(
+    binding: VoiceBinding,
+    override: UtteranceTTSOverride | None,
+    registry: ProviderRegistry,
+) -> VoiceBinding:
+    if override is None:
+        return binding
+    provider_id = override.provider or binding.provider_id
+    selection = override.voice_id or binding.model_id or binding.voice_id
+    capabilities = registry.get(provider_id).get_capabilities(selection)
+    sampling_values = binding.sampling.to_dict() if binding.sampling is not None else {}
+    sampling_values.update(override.generation_options)
+    return VoiceBinding(
+        provider_id=provider_id,
+        model_id=selection if capabilities.model_selection else None,
+        voice_id=selection if capabilities.voice_selection else None,
+        language=(
+            override.language or binding.language
+            if capabilities.language_selection
+            else None
+        ),
+        speed=binding.speed,
+        pitch=binding.pitch,
+        emotion=binding.emotion,
+        instruction_text=(
+            (
+                override.instruction_text
+                if override.instruction_text is not None
+                else binding.instruction_text
+            )
+            if capabilities.instruct_control
+            else None
+        ),
+        sampling=_sampling_options(sampling_values),
+    )
+
+
+def resolve_effective_voice_binding(
+    project: DialogueProject,
+    utterance: Utterance,
+    registry: ProviderRegistry,
+    *,
+    resolver: VoiceResolver | None = None,
+    capabilities_override: ProviderCapabilities | None = None,
+) -> VoiceResolution:
+    """Resolve profile/direct precedence, then apply the existing utterance override."""
+
+    speaker = project.speaker(utterance.speaker_id)
+    if speaker.voice_profile_id is None:
+        config = speaker.tts_config
+        provider = registry.get(config.provider)
+        capabilities = capabilities_override or provider.get_capabilities()
+        binding = _legacy_voice_binding(config, capabilities)
+        resolution = VoiceResolution(
+            VoiceResolutionStatus.RESOLVED,
+            "",
+            binding,
+            VoiceResolutionSource.LEGACY_CONFIGURATION,
+        )
+    else:
+        profile = project.voice_profile(speaker.voice_profile_id)
+        strategy = resolver or ExplicitVoiceResolver()
+        resolution = strategy.resolve(
+            profile,
+            registry,
+            VoiceResolutionContext(
+                require_provider_available=False,
+                validate_catalogs=False,
+            ),
+        )
+        if not resolution.ok or resolution.binding is None:
+            raise VoiceResolutionError(
+                resolution.message or "No se pudo resolver el perfil de voz"
+            )
+        binding = resolution.binding
+    binding = _apply_tts_override_to_binding(binding, utterance.tts_override, registry)
+    validation = validate_voice_binding(binding, registry, validate_catalogs=False)
+    if not validation.ok:
+        raise VoiceResolutionError("; ".join(validation.errors))
+    return replace(resolution, binding=binding)
 
 
 @dataclass(frozen=True)
@@ -145,7 +259,7 @@ def update_speaker_voice(
         language="auto",
     )
     for utterance in project.utterances:
-        if utterance.speaker_id == speaker_id:
+        if utterance.speaker_id == speaker_id and speaker.voice_profile_id is None:
             utterance.mark_stale()
             if utterance.audio_source_kind != "human_recording":
                 utterance.audio_source_kind = effective_tts_config(project, utterance).provider
@@ -166,7 +280,7 @@ def update_speaker_tts(
     speaker.model_id = config.voice_id
     speaker.model_label = config.voice_label
     for utterance in project.utterances:
-        if utterance.speaker_id == speaker_id:
+        if utterance.speaker_id == speaker_id and speaker.voice_profile_id is None:
             utterance.mark_stale()
             if utterance.audio_source_kind != "human_recording":
                 utterance.audio_source_kind = effective_tts_config(project, utterance).provider
@@ -181,6 +295,154 @@ def update_speaker_name(project: DialogueProject, speaker_id: str, name: str) ->
     if speaker.name == clean:
         return
     speaker.name = clean
+    project.touch()
+
+
+def add_voice_profile(project: DialogueProject, profile: VoiceProfile) -> VoiceProfile:
+    profile.validate()
+    if any(item.profile_id == profile.profile_id for item in project.voice_profiles):
+        raise ValueError("Ya existe un perfil de voz con ese profile_id")
+    project.voice_profiles.append(profile)
+    project.touch()
+    return profile
+
+
+def update_voice_profile(
+    project: DialogueProject,
+    profile_id: str,
+    replacement: VoiceProfile,
+) -> None:
+    if replacement.profile_id != profile_id:
+        raise ValueError("No se puede cambiar el profile_id al editar")
+    replacement.validate()
+    index = next(
+        (
+            index
+            for index, profile in enumerate(project.voice_profiles)
+            if profile.profile_id == profile_id
+        ),
+        None,
+    )
+    if index is None:
+        raise ValueError("No se encontró el perfil de voz")
+    previous = project.voice_profiles[index]
+    if previous == replacement:
+        return
+    project.voice_profiles[index] = replacement
+    if _binding_effect_signature(previous.binding) != _binding_effect_signature(
+        replacement.binding
+    ):
+        provider_id = replacement.binding.provider_id if replacement.binding else None
+        assigned_speakers = {
+            speaker.speaker_id
+            for speaker in project.speakers
+            if speaker.voice_profile_id == profile_id
+        }
+        for utterance in project.utterances:
+            if utterance.speaker_id in assigned_speakers:
+                utterance.mark_stale()
+                if provider_id and utterance.audio_source_kind != "human_recording":
+                    utterance.audio_source_kind = provider_id
+    project.touch()
+
+
+def _binding_effect_signature(binding: VoiceBinding | None) -> tuple[object, ...]:
+    if binding is None:
+        return (None,)
+    return (
+        binding.provider_id,
+        binding.model_id,
+        binding.voice_id,
+        binding.language,
+        binding.speed,
+        binding.pitch,
+        binding.emotion,
+        binding.instruction_text,
+        tuple(sorted(binding.sampling.to_dict().items())) if binding.sampling else (),
+    )
+
+
+def duplicate_voice_profile(
+    project: DialogueProject,
+    profile_id: str,
+) -> VoiceProfile:
+    source = project.voice_profile(profile_id)
+    duplicate = VoiceProfile.create(
+        f"{source.name} copia",
+        description=source.description,
+        locale=source.locale,
+        traits=source.traits,
+        tags=source.tags,
+        preferred_provider_ids=source.preferred_provider_ids,
+        binding=source.binding,
+    )
+    return add_voice_profile(project, duplicate)
+
+
+def remove_voice_profile(project: DialogueProject, profile_id: str) -> None:
+    if any(speaker.voice_profile_id == profile_id for speaker in project.speakers):
+        raise ValueError("Desasigna el perfil de todos los hablantes antes de eliminarlo")
+    profile = project.voice_profile(profile_id)
+    project.voice_profiles.remove(profile)
+    project.touch()
+
+
+def _speaker_binding_signature(
+    project: DialogueProject,
+    speaker: SpeakerProfile,
+) -> tuple[object, ...]:
+    if speaker.voice_profile_id is None:
+        config = speaker.tts_config
+        return (
+            config.provider,
+            config.voice_id,
+            config.language,
+            tuple(sorted(config.generation_options.items())),
+            config.instruction_text,
+            None,
+            None,
+            None,
+        )
+    binding = project.voice_profile(speaker.voice_profile_id).binding
+    if binding is None:
+        return ("unresolved", speaker.voice_profile_id)
+    return (
+        binding.provider_id,
+        binding.model_id or binding.voice_id or "",
+        binding.language or "auto",
+        tuple(sorted(binding.sampling.to_dict().items())) if binding.sampling else (),
+        binding.instruction_text,
+        binding.speed,
+        binding.pitch,
+        binding.emotion,
+    )
+
+
+def assign_speaker_voice_profile(
+    project: DialogueProject,
+    speaker_id: str,
+    profile_id: str | None,
+) -> None:
+    speaker = project.speaker(speaker_id)
+    if profile_id is not None:
+        project.voice_profile(profile_id)
+    before = _speaker_binding_signature(project, speaker)
+    if speaker.voice_profile_id == profile_id:
+        return
+    speaker.voice_profile_id = profile_id
+    after = _speaker_binding_signature(project, speaker)
+    if before != after:
+        binding = (
+            project.voice_profile(profile_id).binding
+            if profile_id is not None
+            else None
+        )
+        provider_id = binding.provider_id if binding is not None else speaker.tts_config.provider
+        for utterance in project.utterances:
+            if utterance.speaker_id == speaker_id:
+                utterance.mark_stale()
+                if utterance.audio_source_kind != "human_recording":
+                    utterance.audio_source_kind = provider_id
     project.touch()
 
 
@@ -416,9 +678,16 @@ def _create_default_utterance(
     text: str = "",
 ) -> Utterance:
     selected = speaker_id or project.speakers[0].speaker_id
-    project.speaker(selected)
+    speaker = project.speaker(selected)
     utterance = Utterance.create(order, selected, text)
-    utterance.audio_source_kind = project.speaker(selected).tts_config.provider
+    binding = (
+        project.voice_profile(speaker.voice_profile_id).binding
+        if speaker.voice_profile_id is not None
+        else None
+    )
+    utterance.audio_source_kind = (
+        binding.provider_id if binding is not None else speaker.tts_config.provider
+    )
     return utterance
 
 
@@ -545,6 +814,7 @@ def build_effective_synthesis_plan(
     qwen_execution_mode: str | None = None,
     confirm_cpu_fallback: bool = False,
     capabilities_override: ProviderCapabilities | None = None,
+    voice_resolver: VoiceResolver | None = None,
 ) -> EffectiveSynthesisPlan:
     """Resolve the exact request sent to a provider before computing identity."""
 
@@ -553,7 +823,6 @@ def build_effective_synthesis_plan(
             "Esta intervención utiliza una grabación humana y no puede sintetizarse con TTS"
         )
     speaker = project.speaker(utterance.speaker_id)
-    tts = effective_tts_config(project, utterance)
     if not utterance.text.strip():
         raise ValueError("No se puede sintetizar una intervención vacía")
     try:
@@ -589,10 +858,20 @@ def build_effective_synthesis_plan(
         )
     if not pronunciation.spoken_text.strip():
         raise PronunciationTransformationError("El texto hablado resultante está vacío")
-    provider = provider_registry.get(tts.provider)
-    capabilities = capabilities_override or provider.get_capabilities()
-    selection_id = tts.voice_id.strip()
-    if (capabilities.model_selection or capabilities.voice_selection) and not selection_id:
+    voice_resolution = resolve_effective_voice_binding(
+        project,
+        utterance,
+        provider_registry,
+        resolver=voice_resolver,
+        capabilities_override=capabilities_override,
+    )
+    assert voice_resolution.binding is not None
+    binding = voice_resolution.binding
+    provider = provider_registry.get(binding.provider_id)
+    capabilities = capabilities_override or provider.get_capabilities(binding.model_id)
+    if capabilities.model_selection and not binding.model_id:
+        raise ValueError(f"{speaker.name} no tiene un modelo asignado")
+    if capabilities.voice_selection and not binding.voice_id:
         raise ValueError(f"{speaker.name} no tiene una voz o modelo asignado")
     requested_execution_mode = qwen_execution_mode or execution_mode
     effective_execution_mode = requested_execution_mode
@@ -601,11 +880,14 @@ def build_effective_synthesis_plan(
     request = SynthesisRequest(
         text=pronunciation.spoken_text,
         output_path=output_path,
-        model_id=selection_id if capabilities.model_selection else None,
-        voice_id=selection_id if capabilities.voice_selection else None,
-        language=tts.language if capabilities.language_selection else None,
-        instruction_text=tts.instruction_text if capabilities.instruct_control else None,
-        sampling=_sampling_options(tts.generation_options),
+        model_id=binding.model_id,
+        voice_id=binding.voice_id,
+        language=binding.language,
+        speed=binding.speed,
+        pitch=binding.pitch,
+        emotion=binding.emotion,
+        instruction_text=binding.instruction_text,
+        sampling=binding.sampling,
         execution_mode=(
             effective_execution_mode  # type: ignore[arg-type]
             if capabilities.requires_gpu or capabilities.cpu_execution
@@ -618,6 +900,7 @@ def build_effective_synthesis_plan(
         request,
         identity_for_provider(provider, request),
         pronunciation,
+        voice_resolution,
     )
 
 
@@ -630,6 +913,7 @@ def current_synthesis_identity(
     pronunciation_engine: PronunciationEngine | None = None,
     execution_mode: str = "default",
     capabilities: ProviderCapabilities | None = None,
+    voice_resolver: VoiceResolver | None = None,
 ) -> SynthesisIdentity:
     return build_effective_synthesis_plan(
         project,
@@ -640,6 +924,7 @@ def current_synthesis_identity(
         pronunciation_engine=pronunciation_engine,
         execution_mode=execution_mode,
         capabilities_override=capabilities,
+        voice_resolver=voice_resolver,
     ).identity
 
 
@@ -778,6 +1063,7 @@ def generate_utterance(
     confirm_cpu_fallback: bool = False,
     cache: TTSCache | None = None,
     force_regenerate: bool = False,
+    voice_resolver: VoiceResolver | None = None,
 ) -> Utterance:
     utterance = next(item for item in project.utterances if item.utterance_id == utterance_id)
     if utterance.audio_source_kind == "human_recording":
@@ -799,6 +1085,7 @@ def generate_utterance(
         execution_mode=execution_mode,
         qwen_execution_mode=qwen_execution_mode,
         confirm_cpu_fallback=confirm_cpu_fallback,
+        voice_resolver=voice_resolver,
     )
     active_cache = cache or TTSCache(controlled_root / "cache" / "tts")
     current_artifact_matches = _current_artifact_matches(

@@ -395,7 +395,7 @@ def test_v2_synthesized_audio_migrates_to_dirty_without_synthesis(
 
     migrated = DialogueProject.from_dict(data)
 
-    assert migrated.schema_version == 3
+    assert migrated.schema_version == 4
     assert migrated.utterances[0].status == "stale"
     assert migrated.utterances[0].audio_relative_path == relative
     assert derive_utterance_lifecycle(

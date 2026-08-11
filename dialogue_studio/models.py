@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import Any
 from uuid import UUID, uuid4
 
+from .models_support import is_valid_provider_id
 from .pronunciation import PronunciationProfile, PronunciationRule
+from .voice_profiles import VoiceProfile
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 UTTERANCE_STATES = {"draft", "generating", "ready", "error", "stale"}
 RECOVERABLE_SYNTHESIS_MESSAGE = (
     "La síntesis anterior no terminó. Puedes editar o regenerar esta intervención."
@@ -21,13 +22,6 @@ TTSProvider = str
 TTS_PROVIDERS = {"speechnote", "qwen"}
 AudioSourceKind = str
 AUDIO_SOURCE_KINDS = {"speechnote", "qwen", "human_recording"}
-PROVIDER_ID_PATTERN = re.compile(r"[a-z][a-z0-9_-]*")
-
-
-def is_valid_provider_id(provider_id: str) -> bool:
-    return bool(PROVIDER_ID_PATTERN.fullmatch(provider_id))
-
-
 def is_valid_audio_source_kind(source_kind: str) -> bool:
     return source_kind == "human_recording" or is_valid_provider_id(source_kind)
 
@@ -376,6 +370,7 @@ class SpeakerProfile:
     color_key: str = "accent"
     enabled: bool = True
     tts: SpeakerTTSConfig | None = None
+    voice_profile_id: str | None = None
 
     @classmethod
     def create(
@@ -410,6 +405,11 @@ class SpeakerProfile:
                 legacy_voice_id=model_id,
                 legacy_voice_label=model_label,
             ),
+            voice_profile_id=(
+                str(data["voice_profile_id"])
+                if data.get("voice_profile_id") is not None
+                else None
+            ),
         )
 
     @property
@@ -426,6 +426,8 @@ class SpeakerProfile:
         _valid_uuid(self.speaker_id, "speaker_id")
         if not self.name.strip():
             raise ValueError("Cada hablante necesita un nombre")
+        if self.voice_profile_id is not None:
+            _valid_uuid(self.voice_profile_id, "voice_profile_id")
         self.tts_config.validate()
 
 
@@ -543,6 +545,7 @@ class DialogueProject:
         default_factory=PronunciationProfile
     )
     pronunciation_rules: list[PronunciationRule] = field(default_factory=list)
+    voice_profiles: list[VoiceProfile] = field(default_factory=list)
 
     @classmethod
     def new(cls, title: str = "Diálogo sin título") -> DialogueProject:
@@ -628,6 +631,11 @@ class DialogueProject:
                 for item in data.get("pronunciation_rules", [])
                 if isinstance(item, dict)
             ],
+            voice_profiles=[
+                VoiceProfile.from_dict(item)
+                for item in data.get("voice_profiles", [])
+                if isinstance(item, dict)
+            ],
         )
         if version < 2:
             for utterance in project.utterances:
@@ -653,6 +661,8 @@ class DialogueProject:
             tts = speaker.get("tts")
             if isinstance(tts, dict) and tts.get("instruction_text") is None:
                 tts.pop("instruction_text", None)
+            if speaker.get("voice_profile_id") is None:
+                speaker.pop("voice_profile_id", None)
         for utterance in data["utterances"]:
             utterance["written_text"] = utterance["text"]
             override = utterance.get("tts_override")
@@ -686,6 +696,12 @@ class DialogueProject:
                 return speaker
         raise ValueError("La intervención referencia un hablante inexistente")
 
+    def voice_profile(self, profile_id: str) -> VoiceProfile:
+        for profile in self.voice_profiles:
+            if profile.profile_id == profile_id:
+                return profile
+        raise ValueError("El hablante referencia un perfil de voz inexistente")
+
     def validate(self, *, require_utterance: bool = False) -> None:
         if self.schema_version != SCHEMA_VERSION:
             raise ValueError(f"schema_version no soportada: {self.schema_version}")
@@ -696,6 +712,18 @@ class DialogueProject:
             raise ValueError("pause_ms debe estar entre 0 y 5000")
         for speaker in self.speakers:
             speaker.validate()
+        profile_ids = [profile.profile_id for profile in self.voice_profiles]
+        if len(profile_ids) != len(set(profile_ids)):
+            raise ValueError("Los IDs de perfiles de voz deben ser únicos")
+        for profile in self.voice_profiles:
+            profile.validate()
+        known_profiles = set(profile_ids)
+        for speaker in self.speakers:
+            if (
+                speaker.voice_profile_id is not None
+                and speaker.voice_profile_id not in known_profiles
+            ):
+                raise ValueError("Un hablante referencia un perfil de voz inexistente")
         known_speakers = {speaker.speaker_id for speaker in self.speakers}
         expected_orders = list(range(1, len(self.utterances) + 1))
         if [item.order for item in self.utterances] != expected_orders:
@@ -717,17 +745,11 @@ def effective_tts_config(
     project: DialogueProject, utterance: Utterance
 ) -> SpeakerTTSConfig:
     """Resolve a durable character configuration plus an optional utterance override."""
-    base = project.speaker(utterance.speaker_id).tts_config
+    speaker = project.speaker(utterance.speaker_id)
+    base = effective_speaker_tts_config(project, speaker)
     override = utterance.tts_override
     if override is None:
-        return SpeakerTTSConfig(
-            provider=base.provider,
-            voice_id=base.voice_id,
-            voice_label=base.voice_label,
-            language=base.language,
-            generation_options=dict(base.generation_options),
-            instruction_text=base.instruction_text,
-        )
+        return base
     options = dict(base.generation_options)
     options.update(override.generation_options)
     return SpeakerTTSConfig(
@@ -745,4 +767,37 @@ def effective_tts_config(
             if override.instruction_text is not None
             else base.instruction_text
         ),
+    )
+
+
+def effective_speaker_tts_config(
+    project: DialogueProject,
+    speaker: SpeakerProfile,
+) -> SpeakerTTSConfig:
+    """Expose a compatibility view of direct config or an assigned profile binding."""
+
+    base = speaker.tts_config
+    if speaker.voice_profile_id is not None:
+        profile = project.voice_profile(speaker.voice_profile_id)
+        binding = profile.binding
+        if binding is None:
+            raise ValueError("El perfil asignado no tiene un binding explícito")
+        selection_id = binding.model_id or binding.voice_id or ""
+        base = SpeakerTTSConfig(
+            provider=binding.provider_id,
+            voice_id=selection_id,
+            voice_label=selection_id,
+            language=binding.language or "auto",
+            generation_options=(
+                binding.sampling.to_dict() if binding.sampling is not None else {}
+            ),
+            instruction_text=binding.instruction_text,
+        )
+    return SpeakerTTSConfig(
+        provider=base.provider,
+        voice_id=base.voice_id,
+        voice_label=base.voice_label,
+        language=base.language,
+        generation_options=dict(base.generation_options),
+        instruction_text=base.instruction_text,
     )

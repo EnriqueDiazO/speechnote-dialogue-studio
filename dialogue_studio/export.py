@@ -13,7 +13,7 @@ from typing import Any
 from uuid import UUID
 
 from .audio import AudioError, export_mp3, probe_audio, probe_wave, sha256_file
-from .models import DialogueProject
+from .models import DialogueProject, SpeakerProfile, effective_speaker_tts_config
 from .paths import safe_write_path, slugify
 from .storage import atomic_write_text, deterministic_json
 
@@ -170,11 +170,23 @@ def render_script_markdown(project: DialogueProject) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _render_speaker_voice(project: DialogueProject, speaker: SpeakerProfile) -> str:
+    profile = (
+        project.voice_profile(speaker.voice_profile_id).name
+        if speaker.voice_profile_id is not None
+        else "configuración directa"
+    )
+    try:
+        config = effective_speaker_tts_config(project, speaker)
+    except ValueError:
+        return f"- {speaker.name}: binding pendiente ({profile})"
+    selection = config.voice_label or config.voice_id or "sin selección"
+    return f"- {speaker.name}: {selection} ({config.provider}; {profile})"
+
+
 def render_export_readme(project: DialogueProject) -> str:
     voices = "\n".join(
-        f"- {speaker.name}: {speaker.tts_config.voice_label or speaker.tts_config.voice_id} "
-        f"({speaker.tts_config.provider})"
-        for speaker in project.speakers
+        _render_speaker_voice(project, speaker) for speaker in project.speakers
     )
     return (
         f"# {project.title}\n\n"
