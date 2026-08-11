@@ -68,6 +68,23 @@ class QwenProvider:
             client = self._client_instance()
             self.backend_health = client.health()
             self.backend_preflight = client.preflight()
+        except QwenClientError as exc:
+            self.backend_health["last_error"] = str(exc)
+            if exc.code == "offline":
+                state = ProviderState.NOT_RUNNING
+            elif exc.code in {
+                "qwen_runtime_not_found",
+                "qwen_runtime_missing_qwen_tts",
+            }:
+                state = ProviderState.NOT_INSTALLED
+            else:
+                state = ProviderState.MISCONFIGURED
+            return ProviderStatus(
+                self.provider_id,
+                False,
+                state,
+                message=str(exc),
+            )
         except (OSError, RuntimeError, ValueError) as exc:
             self.backend_health["last_error"] = str(exc)
             return ProviderStatus(
@@ -230,6 +247,15 @@ class QwenProvider:
             code = ProviderErrorCode.OUTPUT_MISSING
         elif error.code in {"invalid_output", "output_invalid"}:
             code = ProviderErrorCode.OUTPUT_INVALID
+        elif error.code in {
+            "cpu_fallback_not_confirmed",
+            "gpu_preflight_blocked",
+            "qwen_runtime_missing_qwen_tts",
+            "qwen_runtime_not_found",
+        }:
+            code = ProviderErrorCode.PROVIDER_MISCONFIGURED
+        elif error.code in {"invalid_mode", "invalid_request", "unsupported_option"}:
+            code = ProviderErrorCode.INVALID_REQUEST
         else:
             code = ProviderErrorCode.SYNTHESIS_FAILED
         return self._error(code, str(error), error.code)

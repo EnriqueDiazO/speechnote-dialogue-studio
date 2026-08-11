@@ -164,6 +164,12 @@ class SpeechNoteProvider:
             backend.SpeechNoteErrorCode.EXTERNAL_ACTIONS_DISABLED: (
                 ProviderErrorCode.PROVIDER_MISCONFIGURED
             ),
+            backend.SpeechNoteErrorCode.MODEL_UNAVAILABLE: (
+                ProviderErrorCode.PROVIDER_MISCONFIGURED
+            ),
+            backend.SpeechNoteErrorCode.PERMISSION_DENIED: (
+                ProviderErrorCode.PROVIDER_MISCONFIGURED
+            ),
         }.get(result.error_code, ProviderErrorCode.SYNTHESIS_FAILED)
         return SynthesisResult(
             ok=False,

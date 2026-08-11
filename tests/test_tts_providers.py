@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from dialogue_studio import speechnote
+from dialogue_studio.qwen_client import QwenClientError
 from dialogue_studio.qwen_service import DEFAULT_MODEL
 from dialogue_studio.tts import (
     ProviderCapabilities,
@@ -227,6 +228,16 @@ def test_qwen_adapter_reports_unavailable_and_rejects_unsupported_instruct(
     unavailable = QwenProvider(tmp_path, client_factory=offline).get_status()
     assert unavailable.available is False
     assert unavailable.state is ProviderState.NOT_RUNNING
+
+    def missing_runtime():
+        raise QwenClientError(
+            "No existe el runtime Qwen",
+            code="qwen_runtime_not_found",
+        )
+
+    missing = QwenProvider(tmp_path, client_factory=missing_runtime).get_status()
+    assert missing.available is False
+    assert missing.state is ProviderState.NOT_INSTALLED
 
     calls = 0
 
