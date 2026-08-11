@@ -24,7 +24,7 @@ def _project_directory(tmp_path: Path) -> Path:
     return directory
 
 
-def test_generating_with_valid_matching_wav_becomes_ready(make_wav, tmp_path: Path) -> None:
+def test_generating_with_unverified_wav_is_preserved_as_stale(make_wav, tmp_path: Path) -> None:
     project = DialogueProject.new()
     utterance = project.utterances[0]
     directory = _project_directory(tmp_path)
@@ -38,11 +38,12 @@ def test_generating_with_valid_matching_wav_becomes_ready(make_wav, tmp_path: Pa
     report = recover_interrupted_synthesis(project, directory, probe=_probe)
 
     assert report.changed
-    assert report.recovered_ready == 1
-    assert utterance.status == "ready"
+    assert report.recovered_ready == 0
+    assert report.converted_recoverable == 1
+    assert utterance.status == "stale"
     assert utterance.duration_seconds == 0.1
     assert utterance.sha256 == sha256_file(wav)
-    assert utterance.error_message is None
+    assert utterance.error_message == RECOVERABLE_MESSAGE
     assert utterance.text == original_text
     assert [speaker.speaker_id for speaker in project.speakers] == speaker_ids
 
@@ -103,7 +104,7 @@ def test_legacy_busy_errors_recover_valid_audio_and_missing_output(
     report = recover_interrupted_synthesis(project, directory, probe=_probe)
 
     assert report.affected_count == 2
-    assert first.status == "ready"
+    assert first.status == "stale"
     assert second.status == "stale"
     assert third.status == "error"
     assert [utterance.utterance_id for utterance in project.utterances] == original_order

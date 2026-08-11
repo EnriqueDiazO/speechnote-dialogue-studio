@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 from .pronunciation import PronunciationProfile, PronunciationRule
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 UTTERANCE_STATES = {"draft", "generating", "ready", "error", "stale"}
 RECOVERABLE_SYNTHESIS_MESSAGE = (
     "La síntesis anterior no terminó. Puedes editar o regenerar esta intervención."
@@ -159,6 +159,129 @@ def validate_relative_path(value: str | None) -> None:
 def _validate_sha256(value: str, label: str) -> None:
     if len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
         raise ValueError(f"{label} debe ser un SHA-256 hexadecimal")
+
+
+@dataclass(frozen=True)
+class SynthesisProvenance:
+    """Durable description of the request and normalized synthesized artifact."""
+
+    source_kind: str
+    provider_id: str
+    model_id: str | None
+    voice_id: str | None
+    language: str | None
+    speed: float | None
+    pitch: float | None
+    emotion: str | None
+    instruction_text: str | None
+    sampling_options: dict[str, int | float]
+    provider_options: dict[str, Any]
+    effective_text_sha256: str
+    synthesis_key: str
+    identity_version: int
+    generated_at: str
+    audio_sha256: str
+    audio_codec: str
+    sample_rate: int
+    channels: int
+    duration_seconds: float
+
+    @classmethod
+    def from_dict(cls, data: object) -> SynthesisProvenance | None:
+        if not isinstance(data, dict):
+            return None
+        return cls(
+            source_kind=str(data.get("source_kind", "synthesized")),
+            provider_id=str(data.get("provider_id", "")),
+            model_id=str(data["model_id"]) if data.get("model_id") is not None else None,
+            voice_id=str(data["voice_id"]) if data.get("voice_id") is not None else None,
+            language=str(data["language"]) if data.get("language") is not None else None,
+            speed=float(data["speed"]) if data.get("speed") is not None else None,
+            pitch=float(data["pitch"]) if data.get("pitch") is not None else None,
+            emotion=str(data["emotion"]) if data.get("emotion") is not None else None,
+            instruction_text=(
+                str(data["instruction_text"])
+                if data.get("instruction_text") is not None
+                else None
+            ),
+            sampling_options=dict(data.get("sampling_options", {})),
+            provider_options=dict(data.get("provider_options", {})),
+            effective_text_sha256=str(data.get("effective_text_sha256", "")),
+            synthesis_key=str(data.get("synthesis_key", "")),
+            identity_version=int(data.get("identity_version", 0)),
+            generated_at=str(data.get("generated_at", "")),
+            audio_sha256=str(data.get("audio_sha256", "")),
+            audio_codec=str(data.get("audio_codec", "")),
+            sample_rate=int(data.get("sample_rate", 0)),
+            channels=int(data.get("channels", 0)),
+            duration_seconds=float(data.get("duration_seconds", 0)),
+        )
+
+    def validate(self) -> None:
+        from .synthesis_identity import canonicalize_identity_value
+
+        if self.source_kind != "synthesized":
+            raise ValueError("Provenance TTS necesita source_kind synthesized")
+        if not is_valid_provider_id(self.provider_id):
+            raise ValueError("Provenance contiene un provider_id no válido")
+        _validate_sha256(self.effective_text_sha256, "effective_text_sha256")
+        _validate_sha256(self.synthesis_key, "synthesis_key")
+        _validate_sha256(self.audio_sha256, "audio_sha256")
+        if self.identity_version < 1 or not self.generated_at:
+            raise ValueError("Provenance de síntesis incompleta")
+        if not self.audio_codec or self.sample_rate <= 0 or self.channels <= 0:
+            raise ValueError("Formato de audio de provenance no válido")
+        if self.duration_seconds <= 0:
+            raise ValueError("Provenance necesita una duración positiva")
+        for name, value in self.sampling_options.items():
+            if not isinstance(name, str) or isinstance(value, bool) or not isinstance(
+                value, (int, float)
+            ):
+                raise ValueError("Sampling de provenance no válido")
+        canonicalize_identity_value(self.provider_options)
+
+
+@dataclass(frozen=True)
+class LastSynthesisAttempt:
+    """Last operation outcome, independent from the current audio artifact state."""
+
+    status: str
+    attempted_at: str
+    synthesis_key: str | None
+    cache_status: str
+    error_code: str | None = None
+    error_message: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: object) -> LastSynthesisAttempt | None:
+        if not isinstance(data, dict):
+            return None
+        return cls(
+            status=str(data.get("status", "")),
+            attempted_at=str(data.get("attempted_at", "")),
+            synthesis_key=(
+                str(data["synthesis_key"])
+                if data.get("synthesis_key") is not None
+                else None
+            ),
+            cache_status=str(data.get("cache_status", "")),
+            error_code=str(data["error_code"]) if data.get("error_code") else None,
+            error_message=(
+                str(data["error_message"]) if data.get("error_message") else None
+            ),
+        )
+
+    def validate(self) -> None:
+        if self.status not in {"success", "error"}:
+            raise ValueError("Estado de último intento desconocido")
+        if self.cache_status not in {"current", "hit", "miss", "force"}:
+            raise ValueError("Estado de caché del último intento desconocido")
+        if not self.attempted_at:
+            raise ValueError("El último intento necesita timestamp")
+        if self.synthesis_key is not None:
+            _validate_sha256(self.synthesis_key, "synthesis_key del último intento")
+        if self.status == "error" and not self.error_message:
+            raise ValueError("Un intento fallido necesita mensaje")
 
 
 @dataclass(frozen=True)
@@ -333,6 +456,8 @@ class Utterance:
     pronunciation_warnings: list[dict[str, Any]] = field(default_factory=list)
     audio_source_kind: AudioSourceKind = "speechnote"
     human_recording: HumanRecording | None = None
+    synthesis_provenance: SynthesisProvenance | None = None
+    last_synthesis_attempt: LastSynthesisAttempt | None = None
 
     @classmethod
     def create(cls, order: int, speaker_id: str, text: str = "") -> Utterance:
@@ -346,6 +471,12 @@ class Utterance:
             values["text"] = str(data["written_text"])
         values["tts_override"] = UtteranceTTSOverride.from_dict(data.get("tts_override"))
         values["human_recording"] = HumanRecording.from_dict(data.get("human_recording"))
+        values["synthesis_provenance"] = SynthesisProvenance.from_dict(
+            data.get("synthesis_provenance")
+        )
+        values["last_synthesis_attempt"] = LastSynthesisAttempt.from_dict(
+            data.get("last_synthesis_attempt")
+        )
         values["utterance_rules"] = [
             PronunciationRule.from_dict(item, expected_scope="utterance")
             for item in data.get("utterance_rules", [])
@@ -374,6 +505,10 @@ class Utterance:
                 raise ValueError("El segmento activo no coincide con la grabación normalizada")
         if self.tts_override is not None:
             self.tts_override.validate()
+        if self.synthesis_provenance is not None:
+            self.synthesis_provenance.validate()
+        if self.last_synthesis_attempt is not None:
+            self.last_synthesis_attempt.validate()
         for rule in self.utterance_rules:
             rule.validate()
             if rule.scope != "utterance":
@@ -497,6 +632,18 @@ class DialogueProject:
         if version < 2:
             for utterance in project.utterances:
                 utterance.audio_source_kind = effective_tts_config(project, utterance).provider
+        if version < 3:
+            for utterance in project.utterances:
+                if utterance.audio_source_kind == "human_recording":
+                    if utterance.human_recording is not None:
+                        utterance.status = "ready"
+                    continue
+                # A legacy synthesized artifact has no request provenance, so it is
+                # preserved but cannot be asserted READY.
+                if utterance.audio_relative_path:
+                    utterance.status = "stale"
+                elif utterance.status == "ready":
+                    utterance.status = "draft"
         project.validate()
         return project
 
@@ -519,6 +666,10 @@ class DialogueProject:
                     override.pop("generation_options", None)
             if utterance.get("audio_fingerprint") is None:
                 utterance.pop("audio_fingerprint", None)
+            if utterance.get("synthesis_provenance") is None:
+                utterance.pop("synthesis_provenance", None)
+            if utterance.get("last_synthesis_attempt") is None:
+                utterance.pop("last_synthesis_attempt", None)
         return data
 
     def touch(self) -> None:

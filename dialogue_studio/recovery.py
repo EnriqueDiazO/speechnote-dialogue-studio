@@ -81,7 +81,15 @@ def _inspect_audio(
             raise ValueError("empty WAV")
         if utterance.utterance_id not in candidate.name:
             return "mismatched", "preserve_partial", None, None
-        return "valid", "mark_ready", info.duration_seconds, sha256_file(candidate)
+        digest = sha256_file(candidate)
+        provenance = utterance.synthesis_provenance
+        if (
+            provenance is not None
+            and provenance.audio_sha256 == digest
+            and utterance.sha256 == digest
+        ):
+            return "valid", "mark_ready", info.duration_seconds, digest
+        return "valid_unverified", "mark_stale_preserve", info.duration_seconds, digest
     except (OSError, RuntimeError, ValueError):
         return "invalid", "preserve_partial", None, None
 
@@ -149,6 +157,12 @@ def recover_interrupted_synthesis(
             utterance.sha256 = item.sha256
             utterance.error_message = None
             report.recovered_ready += 1
+        elif item.proposed_action == "mark_stale_preserve":
+            utterance.status = "stale"
+            utterance.duration_seconds = item.duration_seconds
+            utterance.sha256 = item.sha256
+            utterance.error_message = RECOVERABLE_MESSAGE
+            report.converted_recoverable += 1
         else:
             if item.proposed_action == "preserve_partial":
                 recovered_path = _preserve_partial(project_dir, utterance.audio_relative_path)
