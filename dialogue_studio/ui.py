@@ -15,6 +15,14 @@ import streamlit as st
 from . import __version__
 from .audio import export_mp3, has_ffmpeg, probe_audio, probe_wave, sha256_file
 from .audio_cache import TTSCache
+from .dialogue_script import (
+    CharacterSpeakerAssignment,
+    DialogueScriptValidationError,
+    DialogueSpeakerMapping,
+    ParsedDialogueScript,
+    parse_dialogue_script,
+    suggest_character_speaker_matches,
+)
 from .export import (
     export_project_zip,
     individual_export_filename,
@@ -70,6 +78,7 @@ from .service import (
     add_speaker,
     add_utterance,
     add_voice_profile,
+    append_dialogue_script,
     assign_speaker_voice_profile,
     build_effective_synthesis_plan,
     build_master,
@@ -409,6 +418,7 @@ def _apply_project_widget_reset() -> None:
         "new-speaker-",
         "voice-profile-",
         "new-voice-profile-",
+        "dialogue-script-",
         "pronunciation-project-",
         "utterance-pronunciation-",
     )
@@ -416,6 +426,10 @@ def _apply_project_widget_reset() -> None:
         if key.startswith(prefixes):
             st.session_state.pop(key, None)
     st.session_state.qwen_gallery_records = []
+    st.session_state.dialogue_script_preview = None
+    st.session_state.dialogue_script_preview_source = None
+    st.session_state.dialogue_script_errors = ()
+    st.session_state.dialogue_script_error_source = None
 
 
 def _init_state() -> tuple[AppPaths, ProjectStore]:
@@ -465,6 +479,14 @@ def _init_state() -> tuple[AppPaths, ProjectStore]:
         st.session_state.pronunciation_preview_result = None
     if "pronunciation_import_preview" not in st.session_state:
         st.session_state.pronunciation_import_preview = None
+    if "dialogue_script_preview" not in st.session_state:
+        st.session_state.dialogue_script_preview = None
+    if "dialogue_script_preview_source" not in st.session_state:
+        st.session_state.dialogue_script_preview_source = None
+    if "dialogue_script_errors" not in st.session_state:
+        st.session_state.dialogue_script_errors = ()
+    if "dialogue_script_error_source" not in st.session_state:
+        st.session_state.dialogue_script_error_source = None
     _apply_project_widget_reset()
     GLOBAL_SYNTHESIS_COORDINATOR.clear_abandoned()
     return paths, store
@@ -1792,6 +1814,173 @@ def _profile_binding_errors(
         voice_ids=tuple(item.voice_id for item in detail.voices),
         language_ids=tuple(item.language_id for item in detail.languages),
     ).errors
+
+
+SCRIPT_CREATE_SPEAKER = "__create_script_speaker__"
+
+
+def _render_dialogue_script_import(
+    project: DialogueProject,
+    capabilities: ProjectCapabilities,
+) -> None:
+    st.markdown("## Importar guion de diálogo")
+    st.caption(
+        "Pega un guion con etiquetas PERSONAJE: en líneas independientes. "
+        "La vista previa no modifica el proyecto ni genera audio."
+    )
+    source = st.text_area(
+        "Guion etiquetado",
+        key="dialogue-script-input",
+        height=220,
+        placeholder=(
+            "# Título opcional\n\nPROFESOR:\nBuenos días.\n\n"
+            "ANA:\nProfesor, tengo una pregunta."
+        ),
+        disabled=not capabilities.can_edit_project,
+    )
+    if st.button(
+        "Preparar vista previa",
+        key="dialogue-script-parse",
+        disabled=not capabilities.can_edit_project,
+    ):
+        try:
+            parsed = parse_dialogue_script(source)
+        except DialogueScriptValidationError as exc:
+            st.session_state.dialogue_script_preview = None
+            st.session_state.dialogue_script_preview_source = None
+            st.session_state.dialogue_script_errors = exc.issues
+            st.session_state.dialogue_script_error_source = source
+        else:
+            st.session_state.dialogue_script_preview = parsed
+            st.session_state.dialogue_script_preview_source = source
+            st.session_state.dialogue_script_errors = ()
+            st.session_state.dialogue_script_error_source = None
+            for key in list(st.session_state):
+                if key.startswith("dialogue-script-map-") or key.startswith(
+                    "dialogue-script-new-name-"
+                ):
+                    st.session_state.pop(key, None)
+
+    errors = st.session_state.dialogue_script_errors
+    if source == st.session_state.dialogue_script_error_source:
+        for issue in errors:
+            st.error(f"Línea {issue.line_number}: {issue.reason}")
+
+    preview = st.session_state.dialogue_script_preview
+    if source != st.session_state.dialogue_script_preview_source:
+        if preview is not None and source.strip():
+            st.info("El guion cambió. Prepara de nuevo la vista previa antes de importar.")
+        return
+    if not isinstance(preview, ParsedDialogueScript):
+        return
+
+    summary = st.columns(3)
+    summary[0].metric("Título", preview.title or "Sin título")
+    summary[1].metric("Personajes", len(preview.characters))
+    summary[2].metric("Intervenciones", len(preview.turns))
+    st.markdown("**Vista previa**")
+    for index, turn in enumerate(preview.turns[:8], start=1):
+        compact = " ".join(turn.text.split())
+        snippet = compact if len(compact) <= 150 else compact[:147] + "…"
+        st.text(f"{index}. {turn.character}\n   {snippet}")
+    if len(preview.turns) > 8:
+        st.caption(f"… y {len(preview.turns) - 8} intervenciones más.")
+
+    suggestions = {
+        item.character: item
+        for item in suggest_character_speaker_matches(preview, project.speakers)
+    }
+    speaker_names = {speaker.speaker_id: speaker.name for speaker in project.speakers}
+    options: list[str | None] = [None, *speaker_names, SCRIPT_CREATE_SPEAKER]
+    assignments: list[CharacterSpeakerAssignment] = []
+    unresolved: list[str] = []
+    st.markdown("**Personaje → speaker del proyecto**")
+    for index, character in enumerate(preview.characters):
+        columns = st.columns([1, 2])
+        columns[0].text_input(
+            "Personaje del guion",
+            value=character,
+            key=f"dialogue-script-character-{index}",
+            disabled=True,
+            label_visibility="visible",
+        )
+        mapping_key = f"dialogue-script-map-{index}"
+        suggestion = suggestions[character]
+        if mapping_key not in st.session_state:
+            st.session_state[mapping_key] = suggestion.speaker_id
+        selected = columns[1].selectbox(
+            "Speaker del proyecto",
+            options,
+            format_func=lambda value: (
+                "Sin asignar"
+                if value is None
+                else "Crear speaker nuevo"
+                if value == SCRIPT_CREATE_SPEAKER
+                else speaker_names[value]
+            ),
+            key=mapping_key,
+            disabled=not capabilities.can_edit_project,
+        )
+        if selected is None:
+            unresolved.append(character)
+        elif selected == SCRIPT_CREATE_SPEAKER:
+            new_name = st.text_input(
+                f"Nombre del nuevo speaker para {character}",
+                value=character,
+                key=f"dialogue-script-new-name-{index}",
+                disabled=not capabilities.can_edit_project,
+            ).strip()
+            if not new_name:
+                unresolved.append(character)
+            assignments.append(
+                CharacterSpeakerAssignment.create(character, new_name)
+            )
+        else:
+            assignments.append(
+                CharacterSpeakerAssignment.existing(character, selected)
+            )
+
+    if unresolved:
+        st.warning(
+            "Asigna o crea un speaker para: " + ", ".join(unresolved)
+        )
+    else:
+        st.markdown("**Confirmación**")
+        for assignment in assignments:
+            target = (
+                f'crear "{assignment.new_speaker_name}"'
+                if assignment.create_new
+                else speaker_names[assignment.speaker_id]  # type: ignore[index]
+            )
+            st.caption(f"{assignment.character} → {target}")
+    if st.button(
+        f"Importar {len(preview.turns)} intervenciones",
+        type="primary",
+        key="dialogue-script-confirm",
+        disabled=not capabilities.can_edit_project or bool(unresolved),
+    ):
+        try:
+            result = append_dialogue_script(
+                project,
+                preview,
+                DialogueSpeakerMapping(tuple(assignments)),
+            )
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            st.session_state.dialogue_script_preview = None
+            st.session_state.dialogue_script_preview_source = None
+            st.session_state.dialogue_script_errors = ()
+            st.session_state.dialogue_script_error_source = None
+            _reset_artifacts()
+            _request_project_widget_reset()
+            created = (
+                f" y {len(result.created_speaker_ids)} speakers nuevos"
+                if result.created_speaker_ids
+                else ""
+            )
+            st.toast(f"Se importaron {len(result.utterance_ids)} intervenciones{created}")
+            st.rerun()
 
 
 def _render_voice_profiles(
@@ -3521,6 +3710,8 @@ def main() -> None:
     _render_header(project, capabilities)
     _render_qwen_backend(paths, diagnostics)
     _render_recovery(project, store, capabilities)
+    st.divider()
+    _render_dialogue_script_import(project, capabilities)
     st.divider()
     render_pronunciation(
         project,

@@ -980,6 +980,75 @@ def test_voice_profiles_can_be_created_assigned_inspected_duplicated_and_deleted
     assert app.session_state.project.speakers[0].voice_profile_id is None
 
 
+def test_dialogue_script_preview_maps_characters_and_imports_without_synthesis(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    paths = AppPaths(tmp_path / "Music")
+    monkeypatch.setattr(ui.AppPaths, "discover", classmethod(lambda cls: paths))
+    monkeypatch.setattr(
+        ui,
+        "system_diagnostics",
+        lambda: _diagnostics(tts_available=False),
+    )
+    synthesis_calls: list[object] = []
+
+    def forbidden(*args, **kwargs):
+        synthesis_calls.append((args, kwargs))
+        raise AssertionError("Importar o previsualizar no debe sintetizar")
+
+    monkeypatch.setattr(ui, "generate_utterance", forbidden)
+    monkeypatch.setattr(ui, "_test_voice", forbidden)
+    app = AppTest.from_file("app.py", default_timeout=30).run()
+    project = app.session_state.project
+    before = project.to_dict()
+    source = (
+        "# Clase breve\n\n"
+        "PROFESOR:\nUno.\n\n"
+        "CARLOS:\nDos.\n\n"
+        "PROFESOR:\nTres."
+    )
+
+    _keyed(app.text_area, "dialogue-script-input").set_value(source).run()
+    assert app.session_state.project.to_dict() == before
+    assert synthesis_calls == []
+    _keyed(app.button, "dialogue-script-parse").click().run()
+
+    assert app.session_state.project.to_dict() == before
+    assert synthesis_calls == []
+    assert any(metric.label == "Personajes" and metric.value == "2" for metric in app.metric)
+    assert any(
+        metric.label == "Intervenciones" and metric.value == "3" for metric in app.metric
+    )
+    professor = project.speakers[0]
+    assert _keyed(app.selectbox, "dialogue-script-map-0").value == professor.speaker_id
+    assert _keyed(app.selectbox, "dialogue-script-map-1").value is None
+    assert _keyed(app.button, "dialogue-script-confirm").disabled
+
+    _keyed(app.selectbox, "dialogue-script-map-1").select(
+        ui.SCRIPT_CREATE_SPEAKER
+    ).run()
+    _keyed(app.text_input, "dialogue-script-new-name-1").set_value("Carlos").run()
+    assert not _keyed(app.button, "dialogue-script-confirm").disabled
+    _keyed(app.button, "dialogue-script-confirm").click().run()
+
+    imported_project = app.session_state.project
+    assert synthesis_calls == []
+    assert len(imported_project.speakers) == len(before["speakers"]) + 1
+    assert len(imported_project.utterances) == len(before["utterances"]) + 3
+    carlos = next(speaker for speaker in imported_project.speakers if speaker.name == "Carlos")
+    assert [item.speaker_id for item in imported_project.utterances[-3:]] == [
+        professor.speaker_id,
+        carlos.speaker_id,
+        professor.speaker_id,
+    ]
+    assert [item.status for item in imported_project.utterances[-3:]] == [
+        "draft",
+        "draft",
+        "draft",
+    ]
+
+
 def test_qwen_sampling_and_utterance_override_persist_and_mark_stale(
     monkeypatch, tmp_path: Path
 ) -> None:
