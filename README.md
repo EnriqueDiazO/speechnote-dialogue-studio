@@ -68,7 +68,10 @@ modelo al validar el runtime.
 2. Carga el proyecto de ejemplo o crea un proyecto nuevo.
 3. Usa **Pronunciación** para previsualizar ecuaciones, crear reglas globales o del proyecto y
    confirmar términos técnicos. El texto escrito nunca se reemplaza por la lectura derivada.
-4. Elige el origen del audio por intervención: Speech Note, Qwen o **Grabación humana**. Las
+4. Crea perfiles de voz reutilizables, asigna uno a cada hablante o conserva **Ninguno ·
+   configuración directa**. Cada perfil describe intención sonora y muestra el binding concreto
+   que resolverá. Después elige el origen del audio por intervención: Speech Note, Qwen o
+   **Grabación humana**. Las
    fuentes TTS admiten overrides de voz y pronunciación; la grabación conserva el texto sólo como
    guion o transcripción de referencia.
    Usa **Insertar al inicio** o **Insertar después** para crear intervenciones en cualquier posición;
@@ -108,6 +111,12 @@ el texto resultante de pronunciación—. Las tarjetas derivan `DRAFT`, `DIRTY`,
 `HUMAN` o `MISSING`; un WAV no se considera vigente sólo por existir. Síntesis idénticas entre
 proyectos o intervenciones reutilizan un caché content-addressable de WAV normalizado sin convertirlo
 en almacenamiento primario. Consulta [docs/SYNTHESIS_LIFECYCLE.md](docs/SYNTHESIS_LIFECYCLE.md).
+
+Dialogue Studio también admite perfiles de voz portables que expresan traits abstractos y se
+resuelven a bindings concretos de proveedor/modelo/voz. El ID, nombre y traits del perfil no forman
+parte de la synthesis identity: dos perfiles con el mismo request efectivo comparten caché. La
+estrategia actual usa bindings explícitos, sin heurísticas ni fallback silencioso, y deja un contrato
+estable para resolvers futuros. Consulta [docs/VOICE_PROFILES.md](docs/VOICE_PROFILES.md).
 
 ## Speech Note provider
 

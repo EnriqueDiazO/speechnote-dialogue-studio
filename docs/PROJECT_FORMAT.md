@@ -1,6 +1,6 @@
 # Formato de proyecto
 
-SpeechNote Dialogue Studio usa `schema_version: 3`. El archivo `project.json` está serializado en
+SpeechNote Dialogue Studio usa `schema_version: 4`. El archivo `project.json` está serializado en
 UTF-8, con claves ordenadas e indentación de dos espacios. Un lector debe rechazar versiones
 futuras que no entienda y puede ignorar campos opcionales conocidos ausentes.
 
@@ -17,10 +17,12 @@ El objeto raíz contiene:
 - `pronunciation_profile`: idioma y políticas de matemáticas, siglas, números, unidades y
   puntuación.
 - `pronunciation_rules`: sólo reglas creadas o modificadas por el usuario en este proyecto.
+- `voice_profiles`: biblioteca portable de perfiles de voz del proyecto.
 - `created_at`, `updated_at`: marcas ISO 8601.
 
-Cada perfil de hablante contiene `speaker_id`, `name`, `model_id`, `model_label`, `color_key` y
-`enabled`. `model_id` y `model_label` se conservan para lectores antiguos. El campo opcional `tts`
+Cada hablante contiene `speaker_id`, `name`, `model_id`, `model_label`, `color_key`, `enabled` y el
+`voice_profile_id` opcional. `model_id` y `model_label` se conservan para lectores antiguos. El
+campo opcional `tts`
 es la configuración vigente:
 
 - `provider`: ID estable del proveedor; los integrados son `speechnote` y `qwen`;
@@ -30,13 +32,22 @@ es la configuración vigente:
 - `instruction_text`: reservado para un modelo futuro que anuncie `supports_instruct`; se omite
   en la configuración actual 0.6B.
 
-Un proyecto antiguo sin `tts` se interpreta en memoria como `provider: speechnote`, usando
+Cuando `voice_profile_id` está ausente o es `null`, se usa esta configuración directa. Un proyecto
+antiguo sin `tts` se interpreta en memoria como `provider: speechnote`, usando
 `model_id` como voz. Abrirlo no reescribe el archivo; los campos nuevos aparecen sólo cuando el
 usuario guarda explícitamente.
 
-Los proyectos con `schema_version: 1` o `2` se migran en memoria al abrirlos. El origen de audio de cada
-intervención se deriva de su proveedor TTS efectivo y el archivo original no se reescribe hasta
-que el usuario guarda explícitamente.
+Desde la versión 4, cada elemento de `voice_profiles` contiene un `profile_id` UUID estable, nombre,
+descripción, locale opcional, siete traits abstractos opcionales en escala `[0.0, 1.0]`, tags,
+proveedores preferidos y un `binding` concreto opcional. El binding admite `provider_id`,
+`model_id`, `voice_id`, idioma, velocidad, tono, emoción, instrucción y sampling. No contiene texto,
+rutas ni IDs de intervención. Los profile IDs son únicos y no se puede guardar una referencia rota.
+
+Los proyectos con `schema_version: 1`, `2` o `3` se migran en memoria al abrirlos. La migración
+v3→v4 produce `voice_profiles: []` y deja `voice_profile_id` sin asignar: no crea perfiles
+artificiales ni cambia el request efectivo de ningún hablante legacy. El origen de audio de cada
+intervención se deriva de su proveedor TTS efectivo y el archivo original no se reescribe hasta que
+el usuario guarda explícitamente.
 
 Cada intervención contiene `utterance_id`, `order`, `speaker_id`, `text` y su alias portable
 `written_text`,
