@@ -21,6 +21,7 @@ from .audio import (
     sha256_file,
 )
 from .audio_cache import CacheEntry, TTSCache
+from .dialogue_script import DialogueSpeakerMapping, ParsedDialogueScript
 from .human_recordings import delete_human_recording
 from .models import (
     RECOVERABLE_SYNTHESIS_MESSAGE,
@@ -84,6 +85,13 @@ class EffectiveSynthesisPlan:
     identity: SynthesisIdentity
     pronunciation: PronunciationResult
     voice_resolution: VoiceResolution
+
+
+@dataclass(frozen=True)
+class DialogueImportResult:
+    utterance_ids: tuple[str, ...]
+    created_speaker_ids: tuple[str, ...]
+    character_speaker_ids: tuple[tuple[str, str], ...]
 
 
 class VoiceResolutionError(ValueError):
@@ -736,6 +744,70 @@ def add_utterance(
     """Append a default utterance to preserve the linear-authoring workflow."""
 
     return insert_utterance(project, len(project.utterances), speaker_id, text)
+
+
+def append_dialogue_script(
+    project: DialogueProject,
+    script: ParsedDialogueScript,
+    mapping: DialogueSpeakerMapping,
+) -> DialogueImportResult:
+    """Atomically append parsed turns after resolving every character to a speaker."""
+
+    assignments = {item.character: item for item in mapping.assignments}
+    if len(assignments) != len(mapping.assignments):
+        raise ValueError("El mapping contiene personajes duplicados")
+    expected = set(script.characters)
+    missing = [character for character in script.characters if character not in assignments]
+    extra = sorted(set(assignments) - expected)
+    if missing:
+        raise ValueError("Falta asignar: " + ", ".join(missing))
+    if extra:
+        raise ValueError("El mapping contiene personajes ajenos al guion: " + ", ".join(extra))
+
+    candidate = deepcopy(project)
+    resolved: dict[str, str] = {}
+    created_speaker_ids: list[str] = []
+    for character in script.characters:
+        assignment = assignments[character]
+        if assignment.create_new:
+            if assignment.speaker_id is not None:
+                raise ValueError(
+                    f"{character} no puede crear y seleccionar un speaker a la vez"
+                )
+            name = (assignment.new_speaker_name or "").strip()
+            if not name:
+                raise ValueError(f"El nuevo speaker de {character} necesita un nombre")
+            speaker = add_speaker(candidate, name)
+            created_speaker_ids.append(speaker.speaker_id)
+        else:
+            if assignment.speaker_id is None:
+                raise ValueError(f"El personaje {character} sigue sin asignar")
+            speaker = candidate.speaker(assignment.speaker_id)
+        resolved[character] = speaker.speaker_id
+
+    initial_speaker_count = len(project.speakers)
+    initial_utterance_count = len(project.utterances)
+    utterance_ids: list[str] = []
+    for turn in script.turns:
+        utterance = _create_default_utterance(
+            candidate,
+            len(candidate.utterances) + 1,
+            resolved[turn.character],
+            turn.text,
+        )
+        candidate.utterances.append(utterance)
+        utterance_ids.append(utterance.utterance_id)
+    candidate.touch()
+    candidate.validate()
+
+    project.speakers.extend(candidate.speakers[initial_speaker_count:])
+    project.utterances.extend(candidate.utterances[initial_utterance_count:])
+    project.touch()
+    return DialogueImportResult(
+        tuple(utterance_ids),
+        tuple(created_speaker_ids),
+        tuple((character, resolved[character]) for character in script.characters),
+    )
 
 
 def move_utterance(project: DialogueProject, utterance_id: str, offset: int) -> None:
