@@ -276,15 +276,25 @@ def test_effective_pronunciation_and_model_changes_invalidate_only_request_ident
         normalizer=_normalizer(make_wav),
         cache=cache,
     )
+    alternate = FutureProvider(make_wav)
+    alternate.provider_id = "alternate"
+    registry.register(alternate)
+    original_model = project.speaker(utterance.speaker_id).tts_config.voice_id
     update_speaker_tts(
         project,
         utterance.speaker_id,
-        SpeakerTTSConfig(provider="future", voice_id="another-model", language="auto"),
+        SpeakerTTSConfig(provider="alternate", voice_id=original_model, language="auto"),
     )
-    changed_key = _identity(project, utterance, registry)
+    provider_key = _identity(project, utterance, registry)
     assert derive_utterance_lifecycle(
-        utterance, project_dir, changed_key
+        utterance, project_dir, provider_key
     ) is UtteranceLifecycle.DIRTY
+    update_speaker_tts(
+        project,
+        utterance.speaker_id,
+        SpeakerTTSConfig(provider="alternate", voice_id="another-model", language="auto"),
+    )
+    assert _identity(project, utterance, registry) != provider_key
 
 
 def test_processing_failure_preserves_previous_artifact_and_provenance(
@@ -412,3 +422,40 @@ def test_provenance_roundtrip_preserves_ready_lifecycle(make_wav, tmp_path: Path
     assert derive_utterance_lifecycle(
         reopened_utterance, project_dir, key
     ) is UtteranceLifecycle.READY
+
+
+def test_roundtrip_combines_synthesized_human_and_draft_lifecycles(
+    make_wav,
+    tmp_path: Path,
+) -> None:
+    project, synthesized, _provider, registry, project_dir, cache = _setup(
+        make_wav, tmp_path
+    )
+    generate_utterance(
+        project,
+        project_dir,
+        synthesized.utterance_id,
+        tmp_path,
+        provider_registry=registry,
+        normalizer=_normalizer(make_wav),
+        cache=cache,
+    )
+    human = add_utterance(project, synthesized.speaker_id, "Audio humano")
+    source = make_wav(tmp_path / "roundtrip-human.wav")
+    import_human_recording(project, project_dir, human.utterance_id, source, source.name)
+    draft = add_utterance(project, synthesized.speaker_id, "Aún sin audio")
+    draft.audio_source_kind = "future"
+
+    reopened = DialogueProject.from_dict(project.to_dict())
+    reopened_synthesized, reopened_human, reopened_draft = reopened.utterances
+    key = _identity(reopened, reopened_synthesized, registry)
+
+    assert derive_utterance_lifecycle(
+        reopened_synthesized, project_dir, key
+    ) is UtteranceLifecycle.READY
+    assert derive_utterance_lifecycle(
+        reopened_human, project_dir
+    ) is UtteranceLifecycle.HUMAN
+    assert derive_utterance_lifecycle(
+        reopened_draft, project_dir
+    ) is UtteranceLifecycle.DRAFT
