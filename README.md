@@ -88,6 +88,15 @@ modelo al validar el runtime.
 No cierres Speech Note mientras una voz Piper está trabajando. Las síntesis se ejecutan de forma
 secuencial; nunca se lanzan dos a la vez, incluso al comparar varias voces Qwen.
 
+## Speech Note provider
+
+Speech Note es el proveedor local recomendado. Dialogue Studio invoca la CLI de su Flatpak con una
+lista segura de argumentos, genera un WAV único por intervención y valida el artefacto antes de
+enviarlo al pipeline de normalización. La barra lateral informa disponibilidad, versión y modelo
+TTS activo sin bloquear la edición cuando el proveedor no está disponible. Requisitos, estados,
+timeouts, limitaciones de la CLI y troubleshooting se detallan en
+[docs/SPEECHNOTE_PROVIDER.md](docs/SPEECHNOTE_PROVIDER.md).
+
 La importación humana admite WAV, MP3, M4A, AAC, FLAC, OGG y Opus cuando FFmpeg puede
 decodificarlos. Conserva el archivo original y crea un WAV PCM mono a 48 kHz para reproducción y
 mezcla. Esta fase no graba desde el micrófono. Consulta [docs/HUMAN_RECORDINGS.md](docs/HUMAN_RECORDINGS.md).
