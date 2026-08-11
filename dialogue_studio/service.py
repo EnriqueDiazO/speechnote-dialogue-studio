@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
@@ -19,12 +20,15 @@ from .audio import (
     probe_wave,
     sha256_file,
 )
+from .audio_cache import CacheEntry, TTSCache
 from .human_recordings import delete_human_recording
 from .models import (
     RECOVERABLE_SYNTHESIS_MESSAGE,
     DialogueProject,
+    LastSynthesisAttempt,
     SpeakerProfile,
     SpeakerTTSConfig,
+    SynthesisProvenance,
     Utterance,
     UtteranceTTSOverride,
     effective_tts_config,
@@ -42,20 +46,33 @@ from .pronunciation.import_export import record_rule_usage
 from .qwen_client import synthesize_qwen_text
 from .speechnote import synthesize_text
 from .synthesis import SynthesisBusyError
+from .synthesis_identity import SynthesisIdentity, identity_for_provider
 from .tts import (
+    ProviderCapabilities,
     ProviderErrorCode,
     ProviderRegistry,
     ProviderSynthesisError,
     SamplingOptions,
     SynthesisRequest,
+    TTSProvider,
     create_provider_registry,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class GenerationPaths:
     raw: Path
     normalized: Path
+
+
+@dataclass(frozen=True)
+class EffectiveSynthesisPlan:
+    provider: TTSProvider
+    request: SynthesisRequest
+    identity: SynthesisIdentity
+    pronunciation: PronunciationResult
 
 
 @dataclass(frozen=True)
@@ -164,9 +181,6 @@ def update_speaker_name(project: DialogueProject, speaker_id: str, name: str) ->
     if speaker.name == clean:
         return
     speaker.name = clean
-    for utterance in project.utterances:
-        if utterance.speaker_id == speaker_id:
-            utterance.mark_stale()
     project.touch()
 
 
@@ -335,6 +349,7 @@ def audio_input_fingerprint(
     pronunciation_engine: PronunciationEngine | None = None,
     pronunciation_result: PronunciationResult | None = None,
 ) -> str:
+    """Legacy compatibility fingerprint; new synthesis uses ``SynthesisIdentity``."""
     if utterance.audio_source_kind == "human_recording":
         if utterance.human_recording is None:
             raise ValueError("La intervención humana todavía no tiene una grabación")
@@ -479,6 +494,8 @@ def duplicate_utterance(project: DialogueProject, utterance_id: str) -> Utteranc
     duplicate.duration_seconds = None
     duplicate.sha256 = None
     duplicate.audio_fingerprint = None
+    duplicate.synthesis_provenance = None
+    duplicate.last_synthesis_attempt = None
     duplicate.human_recording = None
     duplicate.audio_source_kind = effective_tts_config(project, source).provider
     duplicate.spoken_text = None
@@ -515,25 +532,22 @@ def delete_utterance(
     project.normalize_order()
 
 
-def generate_utterance(
+def build_effective_synthesis_plan(
     project: DialogueProject,
-    project_dir: Path,
-    utterance_id: str,
-    controlled_root: Path,
+    utterance: Utterance,
+    output_path: Path,
+    provider_registry: ProviderRegistry,
     *,
-    synthesizer: Callable[..., object] = synthesize_text,
-    qwen_synthesizer: Callable[..., object] = synthesize_qwen_text,
-    provider_registry: ProviderRegistry | None = None,
-    normalizer: Callable[..., AudioInfo] = normalize_audio,
-    output_paths: GenerationPaths | None = None,
     global_rules: list[PronunciationRule] | tuple[PronunciationRule, ...] = (),
     pronunciation_engine: PronunciationEngine | None = None,
     allow_pronunciation_fallback: bool = False,
     execution_mode: str = "default",
     qwen_execution_mode: str | None = None,
     confirm_cpu_fallback: bool = False,
-) -> Utterance:
-    utterance = next(item for item in project.utterances if item.utterance_id == utterance_id)
+    capabilities_override: ProviderCapabilities | None = None,
+) -> EffectiveSynthesisPlan:
+    """Resolve the exact request sent to a provider before computing identity."""
+
     if utterance.audio_source_kind == "human_recording":
         raise ValueError(
             "Esta intervención utiliza una grabación humana y no puede sintetizarse con TTS"
@@ -573,107 +587,164 @@ def generate_utterance(
                 ),
             ),
         )
-    effective_text = pronunciation.spoken_text
-    if not effective_text.strip():
+    if not pronunciation.spoken_text.strip():
         raise PronunciationTransformationError("El texto hablado resultante está vacío")
-    paths = output_paths or prepare_generation_paths(project_dir, utterance, controlled_root)
-    previous_state = (
-        utterance.status,
-        utterance.audio_relative_path,
-        utterance.duration_seconds,
-        utterance.sha256,
-        utterance.error_message,
+    provider = provider_registry.get(tts.provider)
+    capabilities = capabilities_override or provider.get_capabilities()
+    selection_id = tts.voice_id.strip()
+    if (capabilities.model_selection or capabilities.voice_selection) and not selection_id:
+        raise ValueError(f"{speaker.name} no tiene una voz o modelo asignado")
+    requested_execution_mode = qwen_execution_mode or execution_mode
+    effective_execution_mode = requested_execution_mode
+    if capabilities.requires_gpu and effective_execution_mode == "default":
+        effective_execution_mode = "cuda"
+    request = SynthesisRequest(
+        text=pronunciation.spoken_text,
+        output_path=output_path,
+        model_id=selection_id if capabilities.model_selection else None,
+        voice_id=selection_id if capabilities.voice_selection else None,
+        language=tts.language if capabilities.language_selection else None,
+        instruction_text=tts.instruction_text if capabilities.instruct_control else None,
+        sampling=_sampling_options(tts.generation_options),
+        execution_mode=(
+            effective_execution_mode  # type: ignore[arg-type]
+            if capabilities.requires_gpu or capabilities.cpu_execution
+            else "default"
+        ),
+        confirm_cpu_fallback=confirm_cpu_fallback,
     )
-    utterance.status = "generating"
-    utterance.error_message = None
-    utterance.updated_at = utc_now()
-    try:
-        registry = provider_registry
-        if registry is None:
+    return EffectiveSynthesisPlan(
+        provider,
+        request,
+        identity_for_provider(provider, request),
+        pronunciation,
+    )
 
-            def legacy_speechnote_adapter(
-                text: str,
-                output_path: Path,
-                root: Path,
-                *,
-                model_id: str,
-            ) -> object:
-                return synthesizer(
-                    model_id,
-                    text,
-                    output_path,
-                    root,
-                    probe=probe_audio,
-                )
 
-            registry = create_provider_registry(
-                controlled_root,
-                speechnote_synthesizer=legacy_speechnote_adapter,
-                qwen_synthesizer=qwen_synthesizer,
-            )
-        provider = registry.get(tts.provider)
-        capabilities = provider.get_capabilities()
-        selection_id = tts.voice_id.strip()
-        if (
-            capabilities.model_selection or capabilities.voice_selection
-        ) and not selection_id:
-            raise ValueError(f"{speaker.name} no tiene una voz o modelo asignado")
-        sampling = _sampling_options(tts.generation_options)
-        requested_execution_mode = qwen_execution_mode or execution_mode
-        request = SynthesisRequest(
-            text=effective_text,
-            output_path=paths.raw,
-            model_id=selection_id if capabilities.model_selection else None,
-            voice_id=selection_id if capabilities.voice_selection else None,
-            language=tts.language if capabilities.language_selection else None,
-            instruction_text=tts.instruction_text,
-            sampling=sampling,
-            execution_mode=(
-                requested_execution_mode  # type: ignore[arg-type]
-                if capabilities.requires_gpu or capabilities.cpu_execution
-                else "default"
-            ),
-            confirm_cpu_fallback=confirm_cpu_fallback,
-        )
-        result = provider.synthesize(request)
-        if not result.ok:
-            if result.error_code is ProviderErrorCode.PROVIDER_BUSY:
-                raise SynthesisBusyError(result.message or "El proveedor TTS está ocupado")
-            raise ProviderSynthesisError(result)
-        info = normalizer(paths.raw, paths.normalized)
-    except SynthesisBusyError:
-        (
-            utterance.status,
-            utterance.audio_relative_path,
-            utterance.duration_seconds,
-            utterance.sha256,
-            utterance.error_message,
-        ) = previous_state
-        raise
-    except (KeyboardInterrupt, SystemExit):
-        utterance.status = "stale"
-        utterance.error_message = RECOVERABLE_SYNTHESIS_MESSAGE
-        utterance.updated_at = utc_now()
-        project.touch()
-        raise
-    except Exception as exc:
-        utterance.status = "error"
-        utterance.error_message = str(exc)
-        utterance.updated_at = utc_now()
-        project.touch()
-        raise
-    utterance.audio_relative_path = paths.normalized.relative_to(project_dir).as_posix()
-    utterance.duration_seconds = info.duration_seconds
-    utterance.sha256 = sha256_file(paths.normalized)
-    persist_pronunciation_result(utterance, pronunciation)
-    utterance.audio_fingerprint = audio_input_fingerprint(
+def current_synthesis_identity(
+    project: DialogueProject,
+    utterance: Utterance,
+    provider_registry: ProviderRegistry,
+    *,
+    global_rules: list[PronunciationRule] | tuple[PronunciationRule, ...] = (),
+    pronunciation_engine: PronunciationEngine | None = None,
+    execution_mode: str = "default",
+    capabilities: ProviderCapabilities | None = None,
+) -> SynthesisIdentity:
+    return build_effective_synthesis_plan(
         project,
         utterance,
+        Path("identity-output.wav"),
+        provider_registry,
         global_rules=global_rules,
         pronunciation_engine=pronunciation_engine,
-        pronunciation_result=pronunciation,
+        execution_mode=execution_mode,
+        capabilities_override=capabilities,
+    ).identity
+
+
+def _default_registry(
+    controlled_root: Path,
+    synthesizer: Callable[..., object],
+    qwen_synthesizer: Callable[..., object],
+) -> ProviderRegistry:
+    def legacy_speechnote_adapter(
+        text: str,
+        output_path: Path,
+        root: Path,
+        *,
+        model_id: str,
+    ) -> object:
+        return synthesizer(model_id, text, output_path, root, probe=probe_audio)
+
+    return create_provider_registry(
+        controlled_root,
+        speechnote_synthesizer=legacy_speechnote_adapter,
+        qwen_synthesizer=qwen_synthesizer,
     )
-    applied_ids = {item.rule_id for item in pronunciation.applied_rules}
+
+
+def _current_artifact_matches(
+    utterance: Utterance,
+    project_dir: Path,
+    identity: SynthesisIdentity,
+) -> bool:
+    provenance = utterance.synthesis_provenance
+    if (
+        provenance is None
+        or provenance.synthesis_key != identity.key
+        or not utterance.audio_relative_path
+    ):
+        return False
+    try:
+        path = safe_write_path(project_dir, utterance.audio_relative_path)
+        info = probe_wave(path)
+        digest = sha256_file(path)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return (
+        path.is_file()
+        and info.is_master_format
+        and info.duration_seconds > 0
+        and digest == provenance.audio_sha256
+        and utterance.sha256 == digest
+    )
+
+
+def _provenance(plan: EffectiveSynthesisPlan, entry: CacheEntry) -> SynthesisProvenance:
+    request = plan.request
+    options = plan.identity.payload["provider_options"]
+    assert isinstance(options, dict)
+    effective_model = getattr(plan.provider, "get_effective_model_id", None)
+    model_id = (
+        effective_model(request) if effective_model is not None else request.model_id
+    )
+    return SynthesisProvenance(
+        source_kind="synthesized",
+        provider_id=plan.provider.provider_id,
+        model_id=model_id,
+        voice_id=request.voice_id,
+        language=request.language,
+        speed=request.speed,
+        pitch=request.pitch,
+        emotion=request.emotion,
+        instruction_text=request.instruction_text,
+        sampling_options=request.sampling.to_dict() if request.sampling else {},
+        provider_options=options,
+        effective_text_sha256=plan.identity.effective_text_sha256,
+        synthesis_key=plan.identity.key,
+        identity_version=plan.identity.version,
+        generated_at=entry.generated_at,
+        audio_sha256=entry.audio_sha256,
+        audio_codec=entry.codec,
+        sample_rate=entry.sample_rate,
+        channels=entry.channels,
+        duration_seconds=entry.duration_seconds,
+    )
+
+
+def _commit_synthesis_success(
+    project: DialogueProject,
+    project_dir: Path,
+    utterance: Utterance,
+    paths: GenerationPaths,
+    plan: EffectiveSynthesisPlan,
+    entry: CacheEntry,
+    cache_status: str,
+    global_rules: list[PronunciationRule] | tuple[PronunciationRule, ...],
+) -> None:
+    utterance.audio_relative_path = paths.normalized.relative_to(project_dir).as_posix()
+    utterance.audio_source_kind = plan.provider.provider_id
+    utterance.duration_seconds = entry.duration_seconds
+    utterance.sha256 = entry.audio_sha256
+    persist_pronunciation_result(utterance, plan.pronunciation)
+    utterance.synthesis_provenance = _provenance(plan, entry)
+    utterance.audio_fingerprint = plan.identity.key
+    attempted_at = utc_now()
+    utterance.last_synthesis_attempt = LastSynthesisAttempt(
+        "success", attempted_at, plan.identity.key, cache_status
+    )
+    applied_ids = {item.rule_id for item in plan.pronunciation.applied_rules}
     project.pronunciation_rules = list(
         record_rule_usage(project.pronunciation_rules, applied_ids)
     )
@@ -684,8 +755,201 @@ def generate_utterance(
         global_rules[:] = record_rule_usage(global_rules, applied_ids)
     utterance.status = "ready"
     utterance.error_message = None
-    utterance.updated_at = utc_now()
+    utterance.updated_at = attempted_at
     project.touch()
+
+
+def generate_utterance(
+    project: DialogueProject,
+    project_dir: Path,
+    utterance_id: str,
+    controlled_root: Path,
+    *,
+    synthesizer: Callable[..., object] = synthesize_text,
+    qwen_synthesizer: Callable[..., object] = synthesize_qwen_text,
+    provider_registry: ProviderRegistry | None = None,
+    normalizer: Callable[..., AudioInfo] = normalize_audio,
+    output_paths: GenerationPaths | None = None,
+    global_rules: list[PronunciationRule] | tuple[PronunciationRule, ...] = (),
+    pronunciation_engine: PronunciationEngine | None = None,
+    allow_pronunciation_fallback: bool = False,
+    execution_mode: str = "default",
+    qwen_execution_mode: str | None = None,
+    confirm_cpu_fallback: bool = False,
+    cache: TTSCache | None = None,
+    force_regenerate: bool = False,
+) -> Utterance:
+    utterance = next(item for item in project.utterances if item.utterance_id == utterance_id)
+    if utterance.audio_source_kind == "human_recording":
+        raise ValueError(
+            "Esta intervención utiliza una grabación humana y no puede sintetizarse con TTS"
+        )
+    paths = output_paths or prepare_generation_paths(project_dir, utterance, controlled_root)
+    registry = provider_registry or _default_registry(
+        controlled_root, synthesizer, qwen_synthesizer
+    )
+    plan = build_effective_synthesis_plan(
+        project,
+        utterance,
+        paths.raw,
+        registry,
+        global_rules=global_rules,
+        pronunciation_engine=pronunciation_engine,
+        allow_pronunciation_fallback=allow_pronunciation_fallback,
+        execution_mode=execution_mode,
+        qwen_execution_mode=qwen_execution_mode,
+        confirm_cpu_fallback=confirm_cpu_fallback,
+    )
+    active_cache = cache or TTSCache(controlled_root / "cache" / "tts")
+    current_artifact_matches = _current_artifact_matches(
+        utterance, project_dir, plan.identity
+    )
+    if not force_regenerate and current_artifact_matches:
+        attempted_at = utc_now()
+        utterance.status = "ready"
+        utterance.error_message = None
+        utterance.last_synthesis_attempt = LastSynthesisAttempt(
+            "success", attempted_at, plan.identity.key, "current"
+        )
+        utterance.updated_at = attempted_at
+        project.touch()
+        LOGGER.info(
+            "current_artifact_reuse provider_id=%s key=%s",
+            plan.provider.provider_id,
+            plan.identity.key[:12],
+        )
+        return utterance
+    if not force_regenerate:
+        try:
+            cached = active_cache.lookup(plan.identity.key)
+            if cached is not None:
+                info = active_cache.materialize(cached, paths.normalized)
+                materialized = replace(
+                    cached,
+                    audio_path=paths.normalized,
+                    duration_seconds=info.duration_seconds,
+                )
+                _commit_synthesis_success(
+                    project,
+                    project_dir,
+                    utterance,
+                    paths,
+                    plan,
+                    materialized,
+                    "hit",
+                    global_rules,
+                )
+                return utterance
+        except (OSError, RuntimeError, ValueError) as exc:
+            LOGGER.warning(
+                "cache_corrupt provider_id=%s key=%s error=%s",
+                plan.provider.provider_id,
+                plan.identity.key[:12],
+                type(exc).__name__,
+            )
+    else:
+        LOGGER.info(
+            "force_regenerate provider_id=%s key=%s",
+            plan.provider.provider_id,
+            plan.identity.key[:12],
+        )
+    previous_had_artifact = bool(utterance.audio_relative_path)
+    utterance.status = "generating"
+    utterance.error_message = None
+    utterance.updated_at = utc_now()
+    try:
+        result = plan.provider.synthesize(plan.request)
+        if not result.ok:
+            if result.error_code is ProviderErrorCode.PROVIDER_BUSY:
+                raise SynthesisBusyError(result.message or "El proveedor TTS está ocupado")
+            raise ProviderSynthesisError(result)
+        normalizer(paths.raw, paths.normalized)
+        info = probe_wave(paths.normalized)
+        if not info.is_master_format or info.duration_seconds <= 0:
+            raise ValueError("El pipeline no produjo un WAV maestro válido")
+        digest = sha256_file(paths.normalized)
+        generated_at = utc_now()
+        entry = CacheEntry(
+            plan.identity.key,
+            paths.normalized,
+            digest,
+            generated_at,
+            info.codec,
+            info.sample_rate,
+            info.channels,
+            info.duration_seconds,
+        )
+        try:
+            entry = active_cache.store(
+                plan.identity.key,
+                paths.normalized,
+                generated_at=generated_at,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            # Cache is an optimization; the validated project artifact still succeeds.
+            LOGGER.warning(
+                "cache_store_failed provider_id=%s key=%s error=%s",
+                plan.provider.provider_id,
+                plan.identity.key[:12],
+                type(exc).__name__,
+            )
+    except (KeyboardInterrupt, SystemExit):
+        utterance.status = (
+            "ready"
+            if current_artifact_matches
+            else "stale"
+            if previous_had_artifact
+            else "error"
+        )
+        utterance.error_message = RECOVERABLE_SYNTHESIS_MESSAGE
+        utterance.last_synthesis_attempt = LastSynthesisAttempt(
+            "error",
+            utc_now(),
+            plan.identity.key,
+            "force" if force_regenerate else "miss",
+            error_code="interrupted",
+            error_message=RECOVERABLE_SYNTHESIS_MESSAGE,
+        )
+        utterance.updated_at = utc_now()
+        project.touch()
+        raise
+    except Exception as exc:
+        utterance.status = (
+            "ready"
+            if current_artifact_matches
+            else "stale"
+            if previous_had_artifact
+            else "error"
+        )
+        utterance.error_message = str(exc)
+        error_code = (
+            exc.result.error_code.value
+            if isinstance(exc, ProviderSynthesisError) and exc.result.error_code is not None
+            else "provider_busy"
+            if isinstance(exc, SynthesisBusyError)
+            else type(exc).__name__
+        )
+        utterance.last_synthesis_attempt = LastSynthesisAttempt(
+            "error",
+            utc_now(),
+            plan.identity.key,
+            "force" if force_regenerate else "miss",
+            error_code=error_code,
+            error_message=str(exc),
+        )
+        utterance.updated_at = utc_now()
+        project.touch()
+        raise
+    _commit_synthesis_success(
+        project,
+        project_dir,
+        utterance,
+        paths,
+        plan,
+        entry,
+        "force" if force_regenerate else "miss",
+        global_rules,
+    )
     return utterance
 
 

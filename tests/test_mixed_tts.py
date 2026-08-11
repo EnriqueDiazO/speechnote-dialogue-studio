@@ -230,6 +230,7 @@ def test_qwen_failure_is_recoverable_and_preserves_previous_audio(tmp_path: Path
     assert captured.value.result.provider_id == "qwen"
     assert captured.value.result.error_code is ProviderErrorCode.SYNTHESIS_FAILED
     assert captured.value.result.backend_error_code == "generation_failed"
-    assert utterance.status == "error"
+    assert utterance.status == "stale"
     assert utterance.audio_relative_path == "audio/normalized/old.wav"
     assert utterance.audio_fingerprint == "old-fingerprint"
+    assert utterance.last_synthesis_attempt.status == "error"
