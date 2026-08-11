@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 import json
 from collections.abc import Container
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -43,6 +43,7 @@ from .models import (
     SpeakerTTSConfig,
     Utterance,
     UtteranceTTSOverride,
+    effective_speaker_tts_config,
     effective_tts_config,
 )
 from .paths import AppPaths
@@ -68,10 +69,14 @@ from .recovery import (
 from .service import (
     add_speaker,
     add_utterance,
+    add_voice_profile,
+    assign_speaker_voice_profile,
+    build_effective_synthesis_plan,
     build_master,
     current_synthesis_identity,
     delete_utterance,
     duplicate_utterance,
+    duplicate_voice_profile,
     generate_utterance,
     insert_utterance,
     insert_utterance_after,
@@ -79,10 +84,12 @@ from .service import (
     prepare_generation_paths,
     project_metrics,
     remove_speaker,
+    remove_voice_profile,
     update_speaker_name,
     update_speaker_tts,
     update_utterance,
     update_utterance_tts_override,
+    update_voice_profile,
 )
 from .speechnote import SpeechNoteError, open_speechnote
 from .srt_export import SRTExportUnavailableError, build_srt, srt_export_filename
@@ -106,12 +113,13 @@ from .tts import (
     ProviderSynthesisError,
     QwenProvider,
     SamplingOptions,
-    SynthesisRequest,
     TTSLanguageInfo,
     TTSModelInfo,
     TTSVoiceInfo,
     create_provider_registry,
 )
+from .voice_profiles import VoiceBinding, VoiceProfile, VoiceTraits
+from .voice_resolver import validate_binding_capabilities
 
 COLORS = {
     "professor": "#D1A65A",
@@ -399,6 +407,8 @@ def _apply_project_widget_reset() -> None:
         "description-",
         "pause-",
         "new-speaker-",
+        "voice-profile-",
+        "new-voice-profile-",
         "pronunciation-project-",
         "utterance-pronunciation-",
     )
@@ -1222,6 +1232,13 @@ def _provider_selection_options(
         config = speaker.tts_config
         if config.provider == provider_id and config.voice_id and config.voice_id not in labels:
             labels[config.voice_id] = config.voice_label or config.voice_id
+    for profile in project.voice_profiles:
+        binding = profile.binding
+        if binding is None or binding.provider_id != provider_id:
+            continue
+        selection_id = binding.model_id or binding.voice_id
+        if selection_id and selection_id not in labels:
+            labels[selection_id] = selection_id
     displayed = {
         voice_id: (
             label if voice_id in current else f"{label} · guardada; no detectada ahora"
@@ -1242,6 +1259,15 @@ def _provider_language_options(
         config = speaker.tts_config
         if config.provider == provider_id and config.language not in languages:
             languages.append(config.language)
+    for profile in project.voice_profiles:
+        binding = profile.binding
+        if (
+            binding is not None
+            and binding.provider_id == provider_id
+            and binding.language is not None
+            and binding.language not in languages
+        ):
+            languages.append(binding.language)
     return languages
 
 
@@ -1259,6 +1285,9 @@ def _provider_ids(
         provider_id = speaker.tts_config.provider
         if provider_id not in provider_ids:
             provider_ids.append(provider_id)
+    for profile in project.voice_profiles:
+        if profile.binding and profile.binding.provider_id not in provider_ids:
+            provider_ids.append(profile.binding.provider_id)
     return provider_ids
 
 
@@ -1442,45 +1471,449 @@ def _default_provider_config(
     )
 
 
+TRAIT_LABELS = {
+    "pace": "Ritmo",
+    "pitch": "Tono",
+    "warmth": "Calidez",
+    "energy": "Energía",
+    "clarity": "Claridad",
+    "authority": "Autoridad",
+    "expressiveness": "Expresividad",
+}
+
+
+def _profile_binding_editor(
+    project: DialogueProject,
+    diagnostics: dict[str, object],
+    binding: VoiceBinding | None,
+    *,
+    key_prefix: str,
+    disabled: bool,
+) -> VoiceBinding:
+    details = _provider_diagnostics(diagnostics)
+    labels = _provider_labels(diagnostics)
+    provider_ids = _provider_ids(project, diagnostics)
+    provider_id = binding.provider_id if binding is not None else provider_ids[0]
+    provider_key = f"{key_prefix}-provider"
+    provider_id = st.selectbox(
+        "Proveedor del binding",
+        provider_ids,
+        index=provider_ids.index(provider_id),
+        format_func=lambda value: labels.get(value, f"{value} · no registrado"),
+        key=provider_key,
+        disabled=disabled,
+    )
+    detail = details.get(provider_id)
+    if detail is None:
+        st.warning("El proveedor guardado no está registrado en esta instalación.")
+        return binding or VoiceBinding(provider_id)
+
+    provider_caps = detail.capabilities
+    model_id: str | None = None
+    voice_id: str | None = None
+    language: str | None = None
+    speed: float | None = None
+    pitch: float | None = None
+    emotion: str | None = None
+    instruction_text: str | None = None
+    sampling: SamplingOptions | None = None
+
+    if provider_caps.model_selection:
+        model_ids = [item.model_id for item in detail.models]
+        current_model = (
+            binding.model_id
+            if binding is not None and binding.provider_id == provider_id
+            else None
+        )
+        if current_model and current_model not in model_ids:
+            model_ids.append(current_model)
+        choices = model_ids or [""]
+        model_key = f"{key_prefix}-{provider_id}-model"
+        model_id = st.selectbox(
+            "Modelo",
+            choices,
+            format_func=lambda value: next(
+                (item.name for item in detail.models if item.model_id == value),
+                value or "Sin modelos detectados",
+            ),
+            key=model_key,
+            disabled=disabled,
+            **_selectbox_model_default(
+                st.session_state,
+                model_key,
+                choices,
+                current_model if current_model in choices else choices[0],
+            ),
+        ) or None
+    if provider_caps.voice_selection:
+        voice_ids = [item.voice_id for item in detail.voices]
+        current_voice = (
+            binding.voice_id
+            if binding is not None and binding.provider_id == provider_id
+            else None
+        )
+        if current_voice and current_voice not in voice_ids:
+            voice_ids.append(current_voice)
+        choices = voice_ids or [""]
+        voice_key = f"{key_prefix}-{provider_id}-voice"
+        voice_id = st.selectbox(
+            "Voz",
+            choices,
+            format_func=lambda value: next(
+                (item.name for item in detail.voices if item.voice_id == value),
+                value or "Sin voces detectadas",
+            ),
+            key=voice_key,
+            disabled=disabled,
+            **_selectbox_model_default(
+                st.session_state,
+                voice_key,
+                choices,
+                current_voice if current_voice in choices else choices[0],
+            ),
+        ) or None
+    if provider_caps.language_selection:
+        language_ids = [item.language_id for item in detail.languages]
+        current_language = (
+            binding.language
+            if binding is not None and binding.provider_id == provider_id
+            else None
+        )
+        if current_language and current_language not in language_ids:
+            language_ids.append(current_language)
+        choices = language_ids or [""]
+        language_key = f"{key_prefix}-{provider_id}-language"
+        language = st.selectbox(
+            "Idioma",
+            choices,
+            format_func=lambda value: QWEN_LANGUAGE_LABELS.get(
+                value, value.title() if value else "Sin idiomas detectados"
+            ),
+            key=language_key,
+            disabled=disabled,
+            **_selectbox_model_default(
+                st.session_state,
+                language_key,
+                choices,
+                current_language if current_language in choices else choices[0],
+            ),
+        ) or None
+    if provider_caps.speed_control:
+        speed = float(
+            st.number_input(
+                "Velocidad",
+                min_value=0.1,
+                max_value=4.0,
+                value=binding.speed if binding and binding.speed is not None else 1.0,
+                step=0.05,
+                key=f"{key_prefix}-{provider_id}-speed",
+                disabled=disabled,
+            )
+        )
+    if provider_caps.pitch_control:
+        pitch = float(
+            st.number_input(
+                "Tono del binding",
+                min_value=-24.0,
+                max_value=24.0,
+                value=binding.pitch if binding and binding.pitch is not None else 0.0,
+                step=0.5,
+                key=f"{key_prefix}-{provider_id}-pitch",
+                disabled=disabled,
+            )
+        )
+    if provider_caps.emotion_control:
+        emotion = st.text_input(
+            "Emoción",
+            value=binding.emotion if binding and binding.emotion else "",
+            key=f"{key_prefix}-{provider_id}-emotion",
+            disabled=disabled,
+        ).strip() or None
+    if provider_caps.instruct_control:
+        instruction_text = st.text_input(
+            "Instrucción de voz",
+            value=(binding.instruction_text if binding else None) or "",
+            key=f"{key_prefix}-{provider_id}-instruction",
+            disabled=disabled,
+        ).strip() or None
+    if provider_caps.seed_control or provider_caps.sampling_controls:
+        binding_config = SpeakerTTSConfig(
+            provider=provider_id,
+            generation_options=(
+                binding.sampling.to_dict()
+                if binding is not None and binding.sampling is not None
+                else {}
+            ),
+        )
+        with st.expander("Sampling del binding"):
+            options, _ = _sampling_controls(
+                binding_config,
+                key_prefix=f"{key_prefix}-{provider_id}-sampling",
+                disabled=disabled,
+            )
+        unchanged_existing_sampling = (
+            binding is not None
+            and binding.provider_id == provider_id
+            and options == _qwen_defaults(binding_config)
+        )
+        sampling = (
+            binding.sampling
+            if unchanged_existing_sampling
+            else _sampling_options(replace(binding_config, generation_options=options))
+        )
+
+    return VoiceBinding(
+        provider_id,
+        model_id=model_id,
+        voice_id=voice_id,
+        language=language,
+        speed=speed,
+        pitch=pitch,
+        emotion=emotion,
+        instruction_text=instruction_text,
+        sampling=sampling,
+    )
+
+
+def _voice_profile_editor(
+    project: DialogueProject,
+    diagnostics: dict[str, object],
+    profile: VoiceProfile | None,
+    *,
+    key_prefix: str,
+    disabled: bool,
+) -> VoiceProfile:
+    name = st.text_input(
+        "Nombre del perfil",
+        value=profile.name if profile else "",
+        key=f"{key_prefix}-name",
+        disabled=disabled,
+    )
+    description = st.text_area(
+        "Descripción sonora",
+        value=profile.description if profile else "",
+        key=f"{key_prefix}-description",
+        height=80,
+        disabled=disabled,
+    )
+    locale = st.text_input(
+        "Locale preferido",
+        value=(profile.locale if profile else None) or "",
+        placeholder="es-MX",
+        key=f"{key_prefix}-locale",
+        disabled=disabled,
+    ).strip() or None
+    tags_text = st.text_input(
+        "Tags (separados por comas)",
+        value=", ".join(profile.tags) if profile else "",
+        key=f"{key_prefix}-tags",
+        disabled=disabled,
+    )
+    trait_names = list(VoiceTraits.__dataclass_fields__)
+    active_traits = st.multiselect(
+        "Traits definidos",
+        trait_names,
+        default=(
+            [name for name in trait_names if getattr(profile.traits, name) is not None]
+            if profile
+            else []
+        ),
+        format_func=lambda value: TRAIT_LABELS[value],
+        key=f"{key_prefix}-active-traits",
+        disabled=disabled,
+        help="0.0 = mínimo, 0.5 = neutral, 1.0 = máximo. Ausente = sin preferencia.",
+    )
+    trait_values: dict[str, float | None] = {name: None for name in trait_names}
+    columns = st.columns(2)
+    for index, trait_name in enumerate(active_traits):
+        current = getattr(profile.traits, trait_name) if profile else None
+        trait_values[trait_name] = columns[index % 2].slider(
+            TRAIT_LABELS[trait_name],
+            min_value=0.0,
+            max_value=1.0,
+            value=float(current if current is not None else 0.5),
+            step=0.05,
+            key=f"{key_prefix}-trait-{trait_name}",
+            disabled=disabled,
+        )
+    provider_ids = _provider_ids(project, diagnostics)
+    preferred = st.multiselect(
+        "Proveedores preferidos",
+        provider_ids,
+        default=list(profile.preferred_provider_ids) if profile else [],
+        format_func=lambda value: _provider_labels(diagnostics).get(value, value),
+        key=f"{key_prefix}-preferred-providers",
+        disabled=disabled,
+    )
+    st.markdown("**Binding explícito**")
+    binding = _profile_binding_editor(
+        project,
+        diagnostics,
+        profile.binding if profile else None,
+        key_prefix=f"{key_prefix}-binding",
+        disabled=disabled,
+    )
+    if profile is None:
+        return VoiceProfile.create(
+            name,
+            description=description,
+            locale=locale,
+            traits=VoiceTraits(**trait_values),
+            tags=tuple(tag.strip() for tag in tags_text.split(",") if tag.strip()),
+            preferred_provider_ids=tuple(preferred),
+            binding=binding,
+        )
+    return replace(
+        profile,
+        name=name.strip(),
+        description=description.strip(),
+        locale=locale,
+        traits=VoiceTraits(**trait_values),
+        tags=tuple(tag.strip() for tag in tags_text.split(",") if tag.strip()),
+        preferred_provider_ids=tuple(preferred),
+        binding=binding,
+    )
+
+
+def _profile_binding_errors(
+    profile: VoiceProfile,
+    diagnostics: dict[str, object],
+) -> tuple[str, ...]:
+    binding = profile.binding
+    if binding is None:
+        return ("El perfil necesita un binding explícito",)
+    detail = _provider_diagnostics(diagnostics).get(binding.provider_id)
+    if detail is None:
+        return (f"Proveedor desconocido: {binding.provider_id}",)
+    return validate_binding_capabilities(
+        binding,
+        detail.capabilities,
+        model_ids=tuple(item.model_id for item in detail.models),
+        voice_ids=tuple(item.voice_id for item in detail.voices),
+        language_ids=tuple(item.language_id for item in detail.languages),
+    ).errors
+
+
+def _render_voice_profiles(
+    project: DialogueProject,
+    diagnostics: dict[str, object],
+    capabilities: ProjectCapabilities,
+) -> None:
+    st.markdown("## Perfiles de voz")
+    st.caption(
+        "La intención sonora se guarda aparte del proveedor y del modelo concretos."
+    )
+    for profile in list(project.voice_profiles):
+        with st.expander(profile.name or "Perfil sin nombre"):
+            candidate = _voice_profile_editor(
+                project,
+                diagnostics,
+                profile,
+                key_prefix=f"voice-profile-{profile.profile_id}",
+                disabled=not capabilities.can_edit_project,
+            )
+            assigned = [
+                speaker.name
+                for speaker in project.speakers
+                if speaker.voice_profile_id == profile.profile_id
+            ]
+            actions = st.columns(3)
+            if actions[0].button(
+                "Guardar perfil",
+                key=f"voice-profile-save-{profile.profile_id}",
+                disabled=not capabilities.can_edit_project,
+            ):
+                try:
+                    candidate.validate()
+                    errors = _profile_binding_errors(candidate, diagnostics)
+                    if errors:
+                        raise ValueError("; ".join(errors))
+                    update_voice_profile(project, profile.profile_id, candidate)
+                    _reset_artifacts()
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
+            if actions[1].button(
+                "Duplicar",
+                key=f"voice-profile-duplicate-{profile.profile_id}",
+                disabled=not capabilities.can_edit_project,
+            ):
+                duplicate_voice_profile(project, profile.profile_id)
+                _reset_artifacts()
+                st.rerun()
+            if actions[2].button(
+                "Eliminar",
+                key=f"voice-profile-delete-{profile.profile_id}",
+                disabled=not capabilities.can_edit_project or bool(assigned),
+                help=(
+                    "Asignado a: " + ", ".join(assigned)
+                    if assigned
+                    else None
+                ),
+            ):
+                try:
+                    remove_voice_profile(project, profile.profile_id)
+                    _reset_artifacts()
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
+
+    with st.expander("Crear perfil de voz"):
+        candidate = _voice_profile_editor(
+            project,
+            diagnostics,
+            None,
+            key_prefix="new-voice-profile",
+            disabled=not capabilities.can_edit_project,
+        )
+        if st.button(
+            "Crear perfil",
+            type="primary",
+            key="new-voice-profile-create",
+            disabled=not capabilities.can_edit_project,
+        ):
+            try:
+                candidate.validate()
+                errors = _profile_binding_errors(candidate, diagnostics)
+                if errors:
+                    raise ValueError("; ".join(errors))
+                add_voice_profile(project, candidate)
+                _reset_artifacts()
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+
+
 def _test_voice(
     paths: AppPaths,
+    project: DialogueProject,
     speaker: SpeakerProfile,
     *,
     text: str | None = None,
     state_key: str = "preview_voice",
 ) -> None:
-    config = speaker.tts_config
     destination = paths.temporary / f"voice-test-{uuid4().hex}.wav"
     test_text = text or f"Hola, soy {speaker.name}. Esta es una prueba de voz."
     with st.spinner(f"Probando la voz de {speaker.name}…"):
-        provider = create_provider_registry(paths.root).get(config.provider)
-        provider_capabilities = provider.get_capabilities()
-        request = SynthesisRequest(
-            text=test_text,
-            output_path=destination,
-            model_id=(config.voice_id if provider_capabilities.model_selection else None),
-            voice_id=(config.voice_id if provider_capabilities.voice_selection else None),
-            language=(
-                config.language if provider_capabilities.language_selection else None
-            ),
-            instruction_text=config.instruction_text,
-            sampling=(
-                _sampling_options(config)
-                if provider_capabilities.seed_control
-                or provider_capabilities.sampling_controls
-                else None
-            ),
+        registry = create_provider_registry(paths.root)
+        preview = Utterance.create(1, speaker.speaker_id, test_text)
+        preview.use_pronunciation_engine = False
+        plan = build_effective_synthesis_plan(
+            project,
+            preview,
+            destination,
+            registry,
             execution_mode=(
                 "cpu"
-                if provider_capabilities.cpu_execution
-                and st.session_state.get("qwen_cpu_emergency_confirmed")
+                if st.session_state.get("qwen_cpu_emergency_confirmed")
                 else "default"
             ),
             confirm_cpu_fallback=bool(
-                provider_capabilities.cpu_execution
-                and st.session_state.get("qwen_cpu_emergency_confirmed")
+                st.session_state.get("qwen_cpu_emergency_confirmed")
             ),
         )
+        provider = plan.provider
+        request = plan.request
 
         def action() -> object:
             result = provider.synthesize(request)
@@ -1494,7 +1927,7 @@ def _test_voice(
 
         run_with_synthesis_state(
             GLOBAL_SYNTHESIS_COORDINATOR,
-            f"voice-test-{config.provider}-{config.voice_id}",
+            f"voice-test-{provider.provider_id}-{request.model_id or request.voice_id}",
             destination,
             st.session_state.session_token,
             action,
@@ -1564,6 +1997,7 @@ def _render_speakers(
         st.caption(f"{labels[provider_id]} · {selection_count} selecciones detectadas")
     for speaker in list(project.speakers):
         config = speaker.tts_config
+        using_profile = speaker.voice_profile_id is not None
         color = COLORS.get(speaker.color_key, COLORS["accent"])
         with st.container(border=True, key=f"speaker-card-{speaker.speaker_id}"):
             st.markdown(
@@ -1586,7 +2020,7 @@ def _render_speakers(
                 index=provider_ids.index(config.provider),
                 format_func=lambda value: labels.get(value, f"{value} · no registrado"),
                 key=f"speaker-provider-{speaker.speaker_id}",
-                disabled=not capabilities.can_edit_project,
+                disabled=not capabilities.can_edit_project or using_profile,
             )
             if provider != config.provider:
                 replacement = _default_provider_config(project, diagnostics, provider)
@@ -1605,6 +2039,36 @@ def _render_speakers(
             if color_key != speaker.color_key:
                 speaker.color_key = color_key
                 project.touch()
+
+            profile_options: list[str | None] = [None, *(
+                profile.profile_id for profile in project.voice_profiles
+            )]
+            selected_profile = st.selectbox(
+                "Perfil de voz",
+                profile_options,
+                index=profile_options.index(speaker.voice_profile_id),
+                format_func=lambda value: (
+                    "Ninguno · configuración directa"
+                    if value is None
+                    else project.voice_profile(value).name
+                ),
+                key=f"speaker-profile-{speaker.speaker_id}",
+                disabled=not capabilities.can_edit_project,
+            )
+            if selected_profile != speaker.voice_profile_id:
+                assign_speaker_voice_profile(
+                    project,
+                    speaker.speaker_id,
+                    selected_profile,
+                )
+                _queue_speaker_widget_reset(speaker.speaker_id)
+                _reset_artifacts()
+                st.rerun()
+            if using_profile:
+                st.caption(
+                    "La configuración directa se conserva como respaldo y queda desactivada "
+                    "mientras exista un perfil asignado."
+                )
 
             detail = details.get(config.provider)
             if detail is None:
@@ -1639,7 +2103,7 @@ def _render_speakers(
                             )
                         ),
                         key=voice_key,
-                        disabled=not capabilities.can_edit_project,
+                        disabled=not capabilities.can_edit_project or using_profile,
                         **_selectbox_model_default(
                             st.session_state, voice_key, choices, current
                         ),
@@ -1665,7 +2129,7 @@ def _render_speakers(
                             value, value.title()
                         ),
                         key=f"speaker-language-{speaker.speaker_id}",
-                        disabled=not capabilities.can_edit_project,
+                        disabled=not capabilities.can_edit_project or using_profile,
                     )
 
                 if provider_caps.instruct_control:
@@ -1673,7 +2137,7 @@ def _render_speakers(
                         "Instrucción de voz",
                         value=config.instruction_text or "",
                         key=f"speaker-instruction-{speaker.speaker_id}",
-                        disabled=not capabilities.can_edit_project,
+                        disabled=not capabilities.can_edit_project or using_profile,
                     ).strip() or None
                 elif config.instruction_text:
                     st.warning("La configuración guardada usa una instrucción no soportada.")
@@ -1683,7 +2147,7 @@ def _render_speakers(
                         generation_options, reset = _sampling_controls(
                             config,
                             key_prefix=f"speaker-{config.provider}-{speaker.speaker_id}",
-                            disabled=not capabilities.can_edit_project,
+                            disabled=not capabilities.can_edit_project or using_profile,
                         )
 
                 updated = SpeakerTTSConfig(
@@ -1709,27 +2173,55 @@ def _render_speakers(
                     if reset:
                         st.rerun()
 
+            try:
+                effective_config = effective_speaker_tts_config(project, speaker)
+                effective_detail = details.get(effective_config.provider)
+            except ValueError:
+                effective_config = config
+                effective_detail = None
+            if using_profile:
+                active_profile = project.voice_profile(speaker.voice_profile_id)
+                active_binding = active_profile.binding
+                st.markdown("**Voz resuelta**")
+                if active_binding is None:
+                    st.warning("El perfil no tiene un binding explícito resoluble.")
+                else:
+                    resolved_label = labels.get(
+                        active_binding.provider_id, active_binding.provider_id
+                    )
+                    resolved_selection = active_binding.model_id or active_binding.voice_id
+                    st.caption(
+                        f"Proveedor: {resolved_label} · "
+                        f"Modelo/voz: {resolved_selection or 'no requerido'} · "
+                        "Origen: binding explícito del perfil"
+                    )
+                    errors = _profile_binding_errors(active_profile, diagnostics)
+                    if errors:
+                        st.warning("; ".join(errors))
+
             actions = st.columns([1, 1, 3])
-            provider_available = capabilities.provider_available(config.provider)
+            provider_available = capabilities.provider_available(
+                effective_config.provider
+            )
             if actions[0].button(
                 "Probar voz",
                 key=f"test-voice-{speaker.speaker_id}",
                 disabled=(
-                    detail is None
+                    effective_detail is None
                     or not provider_available
                     or capabilities.has_active_synthesis
                     or bool(
-                        detail
+                        effective_detail
                         and (
-                            detail.capabilities.model_selection
-                            or detail.capabilities.voice_selection
+                            effective_detail.capabilities.model_selection
+                            or effective_detail.capabilities.voice_selection
                         )
-                        and not config.voice_id
+                        and not effective_config.voice_id
                     )
                 ),
             ):
                 try:
-                    _test_voice(paths, speaker)
+                    _test_voice(paths, project, speaker)
                     _clear_diagnostics_cache()
                 except (
                     OSError,
@@ -3036,11 +3528,14 @@ def main() -> None:
         capabilities,
         lambda speaker, text: _test_voice(
             paths,
+            project,
             speaker,
             text=text,
             state_key="pronunciation_preview_audio",
         ),
     )
+    st.divider()
+    _render_voice_profiles(project, diagnostics, capabilities)
     st.divider()
     _render_speakers(project, paths, diagnostics, capabilities)
     _render_qwen_gallery(project, paths, diagnostics, capabilities)

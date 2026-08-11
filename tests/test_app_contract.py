@@ -923,6 +923,63 @@ def test_registered_future_provider_controls_are_driven_by_capabilities(
     )
 
 
+def test_voice_profiles_can_be_created_assigned_inspected_duplicated_and_deleted(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    paths = AppPaths(tmp_path / "Music")
+    monkeypatch.setattr(ui.AppPaths, "discover", classmethod(lambda cls: paths))
+    monkeypatch.setattr(
+        ui,
+        "system_diagnostics",
+        lambda: _diagnostics(tts_available=True),
+    )
+    app = AppTest.from_file("app.py", default_timeout=30).run()
+    _keyed(app.text_input, "new-voice-profile-name").set_value(
+        "Profesor académico"
+    ).run()
+    _keyed(app.button, "new-voice-profile-create").click().run()
+
+    assert not app.exception
+    assert len(app.session_state.project.voice_profiles) == 1
+    profile = app.session_state.project.voice_profiles[0]
+    assert profile.binding.provider_id == "speechnote"
+    assert profile.binding.model_id == "es_piper_mx_claude_high"
+
+    speaker = app.session_state.project.speakers[0]
+    _keyed(app.selectbox, f"speaker-profile-{speaker.speaker_id}").select(
+        profile.profile_id
+    ).run()
+    assert app.session_state.project.speakers[0].voice_profile_id == profile.profile_id
+    assert any("Origen: binding explícito" in item.value for item in app.caption)
+    assert _keyed(
+        app.selectbox, f"speaker-provider-{speaker.speaker_id}"
+    ).disabled
+    assert _keyed(
+        app.button, f"voice-profile-delete-{profile.profile_id}"
+    ).disabled
+
+    _keyed(app.text_input, f"voice-profile-{profile.profile_id}-name").set_value(
+        "Profesor académico cálido"
+    ).run()
+    _keyed(app.button, f"voice-profile-save-{profile.profile_id}").click().run()
+    assert app.session_state.project.voice_profile(profile.profile_id).name == (
+        "Profesor académico cálido"
+    )
+
+    _keyed(app.button, f"voice-profile-duplicate-{profile.profile_id}").click().run()
+    assert len(app.session_state.project.voice_profiles) == 2
+    assert len(
+        {item.profile_id for item in app.session_state.project.voice_profiles}
+    ) == 2
+
+    _keyed(app.selectbox, f"speaker-profile-{speaker.speaker_id}").select_index(0).run()
+    assert app.session_state.project.speakers[0].voice_profile_id is None
+    _keyed(app.button, f"voice-profile-delete-{profile.profile_id}").click().run()
+    assert len(app.session_state.project.voice_profiles) == 1
+    assert app.session_state.project.speakers[0].voice_profile_id is None
+
+
 def test_qwen_sampling_and_utterance_override_persist_and_mark_stale(
     monkeypatch, tmp_path: Path
 ) -> None:
