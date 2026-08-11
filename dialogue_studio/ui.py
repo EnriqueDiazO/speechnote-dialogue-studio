@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import html
 import json
-from collections.abc import Container
+from collections.abc import Callable, Container
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,10 +41,7 @@ from .human_recordings import (
     reuse_human_recording,
     set_utterance_audio_source,
 )
-from .lifecycle import (
-    UtteranceLifecycle,
-    derive_utterance_lifecycle,
-)
+from .lifecycle import UtteranceLifecycle
 from .models import (
     DialogueProject,
     SpeakerProfile,
@@ -75,6 +72,10 @@ from .recovery import (
     recover_interrupted_synthesis,
 )
 from .service import (
+    BatchSynthesisProgress,
+    BatchSynthesisResult,
+    BatchSynthesisStatus,
+    GenerationPaths,
     add_speaker,
     add_utterance,
     add_voice_profile,
@@ -82,14 +83,16 @@ from .service import (
     assign_speaker_voice_profile,
     build_effective_synthesis_plan,
     build_master,
-    current_synthesis_identity,
+    current_utterance_lifecycle,
     delete_utterance,
     duplicate_utterance,
     duplicate_voice_profile,
+    generate_pending_utterances,
     generate_utterance,
     insert_utterance,
     insert_utterance_after,
     move_utterance,
+    pending_synthesis_summary,
     prepare_generation_paths,
     project_metrics,
     remove_speaker,
@@ -430,6 +433,7 @@ def _apply_project_widget_reset() -> None:
     st.session_state.dialogue_script_preview_source = None
     st.session_state.dialogue_script_errors = ()
     st.session_state.dialogue_script_error_source = None
+    st.session_state.last_pending_batch_result = None
 
 
 def _init_state() -> tuple[AppPaths, ProjectStore]:
@@ -450,6 +454,7 @@ def _init_state() -> tuple[AppPaths, ProjectStore]:
         st.session_state.provider_selection_catalogs = {}
         st.session_state.qwen_session_confirmed = False
         st.session_state.qwen_cpu_emergency_confirmed = False
+        st.session_state.last_pending_batch_result = None
     # ``busy`` existed in v0.1 and could survive an interrupted Streamlit run forever.
     # It is not evidence of a real process-local synthesis and is safe to migrate away.
     st.session_state.pop("busy", None)
@@ -469,6 +474,8 @@ def _init_state() -> tuple[AppPaths, ProjectStore]:
         st.session_state.qwen_session_confirmed = False
     if "qwen_cpu_emergency_confirmed" not in st.session_state:
         st.session_state.qwen_cpu_emergency_confirmed = False
+    if "last_pending_batch_result" not in st.session_state:
+        st.session_state.last_pending_batch_result = None
     if "global_pronunciation_rules" not in st.session_state:
         loaded_dictionary = GlobalPronunciationStore(paths).load()
         st.session_state.global_pronunciation_rules = list(loaded_dictionary.rules)
@@ -560,28 +567,21 @@ def _derived_lifecycle(
     diagnostics: dict[str, object],
     registry: ProviderRegistry,
 ) -> UtteranceLifecycle:
-    if utterance.audio_source_kind == "human_recording":
-        return derive_utterance_lifecycle(utterance, project_dir)
-    current_key: str | None = None
-    try:
-        provider_id = effective_tts_config(project, utterance).provider
-        detail = _provider_diagnostics(diagnostics).get(provider_id)
-        identity = current_synthesis_identity(
-            project,
-            utterance,
-            registry,
-            global_rules=st.session_state.global_pronunciation_rules,
-            execution_mode=(
-                "cpu"
-                if st.session_state.get("qwen_cpu_emergency_confirmed")
-                else "cuda"
-            ),
-            capabilities=detail.capabilities if detail is not None else None,
-        )
-        current_key = identity.key
-    except (OSError, RuntimeError, ValueError):
-        pass
-    return derive_utterance_lifecycle(utterance, project_dir, current_key)
+    provider_id = effective_tts_config(project, utterance).provider
+    detail = _provider_diagnostics(diagnostics).get(provider_id)
+    return current_utterance_lifecycle(
+        project,
+        utterance,
+        project_dir,
+        registry,
+        global_rules=st.session_state.global_pronunciation_rules,
+        execution_mode=(
+            "cpu"
+            if st.session_state.get("qwen_cpu_emergency_confirmed")
+            else "cuda"
+        ),
+        capabilities=detail.capabilities if detail is not None else None,
+    )
 
 
 def _utterance_capabilities(
@@ -2779,6 +2779,114 @@ def _run_generation(
         _clear_diagnostics_cache()
 
 
+def _run_pending_generation(
+    project: DialogueProject,
+    store: ProjectStore,
+    paths: AppPaths,
+) -> None:
+    active = GLOBAL_SYNTHESIS_COORDINATOR.active
+    if active is not None:
+        st.info("Ya hay una síntesis activa.")
+        return
+    directory = _ensure_saved(store)
+    progress = st.progress(0, text="Preparando generación pendiente…")
+    registry = create_provider_registry(paths.root)
+
+    def show_progress(event: BatchSynthesisProgress) -> None:
+        if event.status is None:
+            progress.progress(
+                (event.index - 1) / event.total,
+                text=(
+                    f"{event.index} / {event.total} · Speaker: {event.speaker_name} · "
+                    "Estado: Generando…"
+                ),
+            )
+            return
+        labels = {
+            BatchSynthesisStatus.GENERATED: "Generada",
+            BatchSynthesisStatus.CACHE_HIT: "Reutilizada desde caché",
+            BatchSynthesisStatus.CURRENT_REUSE: "Audio actual reutilizado",
+            BatchSynthesisStatus.FAILED: "Fallida",
+        }
+        progress.progress(
+            event.index / event.total,
+            text=(
+                f"{event.index} / {event.total} · Speaker: {event.speaker_name} · "
+                f"Estado: {labels[event.status]}"
+            ),
+        )
+        if event.status is BatchSynthesisStatus.FAILED:
+            utterance = next(
+                item
+                for item in project.utterances
+                if item.utterance_id == event.utterance_id
+            )
+            st.error(
+                f"Intervención {utterance.order} · {event.speaker_name}: "
+                f"{event.error_message or 'No se pudo generar'}"
+            )
+
+    def persist_progress(current_project: DialogueProject, _utterance: Utterance) -> None:
+        store.save(current_project, directory, sync_directory_name=False)
+        if st.session_state.global_pronunciation_rules:
+            GlobalPronunciationStore(paths).save(
+                st.session_state.global_pronunciation_rules
+            )
+
+    def run_coordinated(
+        utterance: Utterance,
+        output_paths: GenerationPaths,
+        action: Callable[[], Utterance],
+    ) -> Utterance:
+        completed = run_with_synthesis_state(
+            GLOBAL_SYNTHESIS_COORDINATOR,
+            utterance.utterance_id,
+            output_paths.raw,
+            st.session_state.session_token,
+            action,
+        )
+        assert isinstance(completed, Utterance)
+        return completed
+
+    try:
+        result = generate_pending_utterances(
+            project,
+            directory,
+            paths.root,
+            provider_registry=registry,
+            global_rules=st.session_state.global_pronunciation_rules,
+            allow_pronunciation_fallback=lambda utterance: bool(
+                st.session_state.get(
+                    f"utterance-pronunciation-fallback-{utterance.utterance_id}",
+                    False,
+                )
+            ),
+            execution_mode=(
+                "cpu"
+                if st.session_state.get("qwen_cpu_emergency_confirmed")
+                else "cuda"
+            ),
+            confirm_cpu_fallback=bool(
+                st.session_state.get("qwen_cpu_emergency_confirmed")
+            ),
+            cache=TTSCache(paths.tts_cache),
+            on_progress=show_progress,
+            persist=persist_progress,
+            operation_runner=run_coordinated,
+        )
+        st.session_state.last_pending_batch_result = result
+        _reset_artifacts()
+        if result.failed:
+            st.warning(
+                f"Generación terminada: {result.failed} intervención(es) fallida(s)."
+            )
+        else:
+            st.toast("Generación pendiente completada")
+    finally:
+        GLOBAL_SYNTHESIS_COORDINATOR.clear_abandoned()
+        _clear_diagnostics_cache()
+
+
 def _generate_one(
     project: DialogueProject,
     store: ProjectStore,
@@ -3502,23 +3610,83 @@ def _render_global_actions(
     project_dir = Path(st.session_state.project_dir) if st.session_state.project_dir else None
     capabilities = _project_capabilities(project, diagnostics, project_dir)
     st.markdown("## Mezcla y exportación")
-    pending = [
-        item.utterance_id
-        for item in project.utterances
-        if item.status in {"draft", "stale", "error"}
-        and (
-            item.audio_source_kind == "human_recording"
-            or (
-                item.text.strip()
-                and (
-                    effective_tts_config(project, item).voice_id
-                    or not capabilities.provider_requires_selection(
-                        effective_tts_config(project, item).provider
-                    )
-                )
+    summary = pending_synthesis_summary(
+        project,
+        project_dir,
+        create_provider_registry(paths.root),
+        global_rules=st.session_state.global_pronunciation_rules,
+        execution_mode=(
+            "cpu"
+            if st.session_state.get("qwen_cpu_emergency_confirmed")
+            else "cuda"
+        ),
+    )
+    summary_columns = st.columns(6)
+    for column, label, value in zip(
+        summary_columns,
+        ("READY", "DRAFT", "DIRTY", "HUMAN", "ERROR", "MISSING"),
+        (
+            summary.ready,
+            summary.draft,
+            summary.dirty,
+            summary.human,
+            summary.error,
+            summary.missing,
+        ),
+        strict=True,
+    ):
+        column.metric(label, value)
+    st.caption(f"Pendientes de generar: {summary.pending} (DRAFT + DIRTY)")
+    if summary.pending == 0:
+        st.info("No hay intervenciones pendientes.")
+
+    previous_result = st.session_state.get("last_pending_batch_result")
+    if isinstance(previous_result, BatchSynthesisResult):
+        if previous_result.failed:
+            st.warning("Generación terminada con intervenciones fallidas.")
+        else:
+            st.success("Generación terminada.")
+        result_columns = st.columns(6)
+        for column, label, value in zip(
+            result_columns,
+            (
+                "Procesadas",
+                "Generadas",
+                "Desde caché",
+                "Fallidas",
+                "Omitidas READY",
+                "Omitidas HUMAN",
+            ),
+            (
+                previous_result.processed,
+                previous_result.generated,
+                previous_result.cache_hits,
+                previous_result.failed,
+                previous_result.lifecycle.ready,
+                previous_result.lifecycle.human,
+            ),
+            strict=True,
+        ):
+            column.metric(label, value)
+        if previous_result.lifecycle.error or previous_result.lifecycle.missing:
+            st.caption(
+                f"Omitidas ERROR: {previous_result.lifecycle.error} · "
+                f"Omitidas MISSING: {previous_result.lifecycle.missing}"
             )
-        )
-    ]
+        failures = [
+            item
+            for item in previous_result.items
+            if item.status is BatchSynthesisStatus.FAILED
+        ]
+        if failures:
+            with st.expander("Ver fallos de la última generación"):
+                for item in failures:
+                    speaker = project.speaker(item.speaker_id)
+                    st.error(
+                        f"Intervención {item.order} · {speaker.name}: "
+                        f"{item.error_message or item.error_code or 'Error de síntesis'}"
+                    )
+
     all_nonempty = [
         item.utterance_id
         for item in project.utterances
@@ -3553,13 +3721,12 @@ def _render_global_actions(
         "Generar pendientes",
         type="primary",
         disabled=(
-            not pending
+            summary.pending == 0
             or capabilities.has_active_synthesis
-            or not providers_available(pending)
         ),
         use_container_width=True,
     ):
-        _run_generation(project, store, paths, pending)
+        _run_pending_generation(project, store, paths)
         st.rerun()
     if controls[1].button(
         "Generar todas",

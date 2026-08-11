@@ -16,8 +16,10 @@ from dialogue_studio.speechnote import TTSModel
 from dialogue_studio.synthesis import SynthesisCoordinator
 from dialogue_studio.tts import (
     ProviderCapabilities,
+    ProviderRegistry,
     ProviderState,
     ProviderStatus,
+    SynthesisResult,
     TTSLanguageInfo,
     TTSVoiceInfo,
 )
@@ -100,6 +102,57 @@ def test_sidebar_shows_speechnote_availability_version_and_active_model(
         == "Speech Note · modelo activo · Profesor (es_piper_mx_claude_high)"
         for item in app.caption
     )
+
+
+def test_pending_summary_and_action_render_without_provider_synthesis(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    class RenderOnlyProvider:
+        provider_id = "speechnote"
+        display_name = "Render-only Speech Note"
+
+        def __init__(self) -> None:
+            self.synthesis_calls = 0
+
+        def get_status(self):
+            return ProviderStatus(self.provider_id, True, ProviderState.AVAILABLE)
+
+        def get_capabilities(self, model_id=None):
+            return ProviderCapabilities(model_selection=True)
+
+        def get_identity_options(self, request):
+            return {"adapter": "render-only"}
+
+        def list_models(self):
+            return ()
+
+        def list_voices(self, model_id=None):
+            return ()
+
+        def list_languages(self, model_id=None):
+            return ()
+
+        def synthesize(self, request):
+            self.synthesis_calls += 1
+            return SynthesisResult(True, self.provider_id, request.output_path)
+
+    paths = AppPaths(tmp_path / "Música")
+    provider = RenderOnlyProvider()
+    registry = ProviderRegistry((provider,))
+    monkeypatch.setattr(ui.AppPaths, "discover", classmethod(lambda cls: paths))
+    monkeypatch.setattr(ui, "system_diagnostics", lambda: _diagnostics(tts_available=True))
+    monkeypatch.setattr(ui, "create_provider_registry", lambda _root: registry)
+
+    app = AppTest.from_file("app.py", default_timeout=30).run()
+
+    metrics = {metric.label: metric.value for metric in app.metric}
+    assert not app.exception
+    assert metrics["DRAFT"] == "1"
+    assert metrics["READY"] == "0"
+    assert any("Pendientes de generar: 1" in item.value for item in app.caption)
+    assert not _button(app, "Generar pendientes").disabled
+    assert provider.synthesis_calls == 0
 
 
 def test_app_loads_sample_edits_adds_and_reorders_without_synthesis(
