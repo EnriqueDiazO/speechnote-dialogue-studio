@@ -120,8 +120,11 @@ estable para resolvers futuros. Consulta [docs/VOICE_PROFILES.md](docs/VOICE_PRO
 
 También puede importar guiones de texto etiquetados por personaje, previsualizarlos y asociar cada
 personaje con un speaker existente o nuevo antes de agregar las intervenciones. La importación no
-selecciona voces ni sintetiza. Consulta
-[docs/DIALOGUE_SCRIPT_IMPORT.md](docs/DIALOGUE_SCRIPT_IMPORT.md).
+selecciona voces ni sintetiza. Después, **Generar pendientes** sintetiza secuencialmente las
+intervenciones importadas que estén `DRAFT` o `DIRTY`, reutilizando el caché y omitiendo audio listo,
+humano, fallido o ausente. Consulta
+[docs/DIALOGUE_SCRIPT_IMPORT.md](docs/DIALOGUE_SCRIPT_IMPORT.md) y
+[docs/BATCH_SYNTHESIS.md](docs/BATCH_SYNTHESIS.md).
 
 ## Speech Note provider
 
