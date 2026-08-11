@@ -37,8 +37,12 @@ def _diagnostics(
             TTSModel("es_piper_mx_claude_high", "Profesor"),
             TTSModel("es_piper_es_sharvard_medium_1", "Estudiante"),
         ],
-        "active": None,
+        "active": (
+            TTSModel("es_piper_mx_claude_high", "Profesor") if tts_available else None
+        ),
         "error": None if tts_available else "Speech Note no está disponible",
+        "speechnote_status": "available" if tts_available else "not_installed",
+        "speechnote_version": "4.8.4" if tts_available else None,
         "qwen": {
             "ok": qwen_available,
             "state": "idle" if qwen_available else "offline",
@@ -70,6 +74,24 @@ def _diagnostics(
             "supports_language_selection": True,
         },
     }
+
+
+def test_sidebar_shows_speechnote_availability_version_and_active_model(
+    monkeypatch, tmp_path: Path
+) -> None:
+    paths = AppPaths(tmp_path / "Música")
+    monkeypatch.setattr(ui.AppPaths, "discover", classmethod(lambda cls: paths))
+    monkeypatch.setattr(ui, "system_diagnostics", lambda: _diagnostics(tts_available=True))
+
+    app = AppTest.from_file("app.py", default_timeout=30).run()
+
+    assert not app.exception
+    assert any("Speech Note Disponible" in item.value for item in app.markdown)
+    assert any("versión 4.8.4" in item.value for item in app.markdown)
+    assert any(
+        item.value == "Modelo activo · Profesor (es_piper_mx_claude_high)"
+        for item in app.caption
+    )
 
 
 def test_app_loads_sample_edits_adds_and_reorders_without_synthesis(

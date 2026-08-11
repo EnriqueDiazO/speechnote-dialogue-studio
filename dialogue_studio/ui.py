@@ -80,11 +80,12 @@ from .service import (
     update_utterance_tts_override,
 )
 from .speechnote import (
+    SpeechNoteAvailabilityStatus,
     SpeechNoteError,
-    check_flatpak,
-    check_speechnote_installed,
-    check_speechnote_open,
+    SpeechNoteErrorCode,
+    SpeechNoteSynthesisError,
     get_active_tts_model,
+    get_availability,
     list_tts_models,
     open_speechnote,
     synthesize_text,
@@ -191,6 +192,8 @@ def system_diagnostics() -> dict[str, object]:
         "models": [],
         "active": None,
         "error": None,
+        "speechnote_status": SpeechNoteAvailabilityStatus.NOT_INSTALLED.value,
+        "speechnote_version": None,
         "qwen": {
             "ok": False,
             "state": "offline",
@@ -213,15 +216,19 @@ def system_diagnostics() -> dict[str, object]:
         "qwen_diagnostic": None,
     }
     try:
-        data["flatpak"] = check_flatpak()
-        data["installed"] = check_speechnote_installed()
-        if data["installed"]:
-            data["open"] = check_speechnote_open()
-            if data["open"]:
-                data["models"] = list_tts_models()
-                data["active"] = get_active_tts_model()
+        availability = get_availability()
+        data["flatpak"] = availability.flatpak_available
+        data["installed"] = availability.installed
+        data["open"] = availability.running
+        data["speechnote_status"] = availability.status.value
+        data["speechnote_version"] = availability.version
+        data["error"] = availability.message
+        if availability.running:
+            data["models"] = list_tts_models()
+            data["active"] = get_active_tts_model()
     except (RuntimeError, SpeechNoteError) as exc:
         data["error"] = str(exc)
+        data["speechnote_status"] = SpeechNoteAvailabilityStatus.COMMAND_FAILED.value
     try:
         qwen = QwenClient()
         data["qwen"] = qwen.health()
@@ -414,9 +421,13 @@ def _project_capabilities(
     external_state = diagnostics.get(
         "external_actions_enabled", st.session_state.external_actions_enabled
     )
-    tts_available = (
-        bool(diagnostics["installed"]) and bool(diagnostics["open"]) and external_state is not False
+    status = diagnostics.get("speechnote_status")
+    provider_healthy = (
+        status == SpeechNoteAvailabilityStatus.AVAILABLE.value
+        if status is not None
+        else bool(diagnostics["installed"]) and bool(diagnostics["open"])
     )
+    tts_available = provider_healthy and external_state is not False
     qwen_status = diagnostics.get("qwen", {})
     qwen_state = qwen_status.get("state", "offline") if isinstance(qwen_status, dict) else "offline"
     raw_preflight = diagnostics.get("qwen_preflight")
@@ -477,7 +488,17 @@ def _render_sidebar(
         st.markdown("### SpeechNote Dialogue Studio")
         st.caption("Estudio local de diálogo")
         st.markdown("#### Estado del sistema")
-        _system_line("Speech Note", bool(diagnostics["installed"]))
+        _system_line(
+            "Speech Note",
+            capabilities.speechnote_available,
+            "Disponible" if capabilities.speechnote_available else "No disponible",
+        )
+        version = diagnostics.get("speechnote_version")
+        _system_line(
+            "Instalación Flatpak",
+            bool(diagnostics["installed"]),
+            f"versión {version}" if version else "",
+        )
         _system_line("Aplicación abierta", bool(diagnostics["open"]))
         external_state = diagnostics.get(
             "external_actions_enabled", st.session_state.external_actions_enabled
@@ -494,6 +515,17 @@ def _render_sidebar(
             else "",
         )
         _system_line("FFmpeg", bool(diagnostics["ffmpeg"]))
+        active_model = diagnostics.get("active")
+        active_id = getattr(active_model, "model_id", None)
+        active_label = getattr(active_model, "label", None)
+        st.caption(
+            "Modelo activo · "
+            + (
+                f"{active_label} ({active_id})"
+                if active_id and active_label
+                else str(active_id or "ninguno detectado")
+            )
+        )
         st.caption(f"Música · {paths.music_dir}")
         if diagnostics["error"]:
             st.warning(str(diagnostics["error"]))
@@ -1776,10 +1808,16 @@ def _run_generation(
             except SynthesisBusyError:
                 failures += 1
                 st.info(f"Sintetizando intervención {utterance.order:02d}…")
+            except SpeechNoteSynthesisError as exc:
+                failures += 1
+                if exc.code is SpeechNoteErrorCode.EXTERNAL_ACTIONS_DISABLED:
+                    st.session_state.external_actions_enabled = False
+                st.error(
+                    f"Intervención {utterance.order}: "
+                    "No se pudo generar esta intervención con Speech Note."
+                )
             except (OSError, RuntimeError, ValueError) as exc:
                 failures += 1
-                if "invocación externa está deshabilitada" in str(exc).lower():
-                    st.session_state.external_actions_enabled = False
                 st.error(f"Intervención {utterance.order}: {exc}")
             finally:
                 store.save(project, directory, sync_directory_name=False)
