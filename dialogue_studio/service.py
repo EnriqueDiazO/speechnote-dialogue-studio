@@ -319,13 +319,13 @@ def time_dialogue_audio(
     rates = {segment.sample_rate for segment in segments}
     if len(rates) != 1:
         raise ValueError("Todos los segmentos del diálogo deben usar la misma frecuencia")
-    pause = pause_sample_count(rates.pop(), pause_ms)
+    rate = rates.pop()
     cursor = 0
     timeline: list[TimedDialogueAudio] = []
     for segment in segments:
         end = cursor + segment.frame_count
         timeline.append(TimedDialogueAudio(segment, cursor, end))
-        cursor = end + pause
+        cursor = end + pause_sample_count(rate, segment.utterance.gap_ms(pause_ms))
     return tuple(timeline)
 
 
@@ -500,7 +500,7 @@ def duplicate_voice_profile(
         preferred_provider_ids=source.preferred_provider_ids,
         binding=source.binding,
     )
-    return add_voice_profile(project, duplicate)
+    return add_voice_profile(project, replace(duplicate, lab=source.lab))
 
 
 def remove_voice_profile(project: DialogueProject, profile_id: str) -> None:
@@ -517,13 +517,16 @@ def _speaker_binding_signature(
 ) -> tuple[object, ...]:
     if speaker.voice_profile_id is None:
         config = speaker.tts_config
+        # Speech Note's single selector occupies model_id in the provider contract.
+        selection = ((config.voice_id, None) if config.provider == "speechnote"
+                     else (config.model_id, config.voice_id))
         return (
             config.provider,
-            (config.model_id, config.voice_id),
-            config.language,
+            selection,
+            "auto" if config.provider == "speechnote" else config.language,
             tuple(sorted(config.generation_options.items())),
             config.instruction_text,
-            None,
+            config.speed,
             None,
             None,
         )
@@ -944,6 +947,7 @@ def duplicate_utterance(project: DialogueProject, utterance_id: str) -> Utteranc
     source = project.utterances[index]
     duplicate = deepcopy(source)
     duplicate.utterance_id = Utterance.create(1, source.speaker_id).utterance_id
+    duplicate.lab_take = None
     duplicate.audio_relative_path = None
     duplicate.duration_seconds = None
     duplicate.sha256 = None
@@ -1277,6 +1281,7 @@ def _commit_synthesis_success(
     cache_status: str,
     global_rules: list[PronunciationRule] | tuple[PronunciationRule, ...],
 ) -> None:
+    utterance.lab_take = None
     utterance.audio_relative_path = paths.normalized.relative_to(project_dir).as_posix()
     utterance.audio_source_kind = plan.provider.provider_id
     utterance.duration_seconds = entry.duration_seconds
@@ -1789,7 +1794,15 @@ def inspect_utterance_audio(
         )
         return DialogueAudioIssue(utterance.order, reason)
     try:
+        if take := utterance.lab_take:
+            if sha256_file(path) != take.source_sha256:
+                return DialogueAudioIssue(utterance.order, "cambió la fuente de Voice Lab")
+            path = safe_write_path(project_dir, take.relative_path)
+            if not path.is_file() or sha256_file(path) != take.sha256:
+                return DialogueAudioIssue(utterance.order, "variante de Voice Lab inválida")
         info = probe_wave(path)
+        if take and info.frame_count != take.frames:
+            return DialogueAudioIssue(utterance.order, "duración de Voice Lab incoherente")
     except (OSError, RuntimeError, ValueError):
         return DialogueAudioIssue(utterance.order, "el audio seleccionado no es válido")
     if not info.is_master_format or not info.frame_count or info.frame_count <= 0:
@@ -1833,14 +1846,15 @@ def build_master(project: DialogueProject, project_dir: Path) -> tuple[Path, Aud
     paths = [segment.path for segment in segments]
     token = uuid4().hex[:10]
     destination = safe_write_path(project_dir, f"exports/dialogue-{token}.wav")
-    return destination, concatenate_waves(paths, destination, project.pause_ms)
+    gaps = [s.utterance.gap_ms(project.pause_ms) for s in segments[:-1]]
+    return destination, concatenate_waves(paths, destination, project.pause_ms, gaps_ms=gaps)
 
 
 def project_metrics(project: DialogueProject) -> dict[str, Any]:
     generated = sum(item.status == "ready" for item in project.utterances)
-    duration = sum(item.duration_seconds or 0 for item in project.utterances)
-    if generated > 1:
-        duration += (generated - 1) * project.pause_ms / 1000
+    duration = sum(item.playback_seconds or 0 for item in project.utterances)
+    ready = [item for item in project.utterances if item.status == "ready"]
+    duration += sum(item.gap_ms(project.pause_ms) for item in ready[:-1]) / 1000
     return {
         "utterances": len(project.utterances),
         "generated": generated,

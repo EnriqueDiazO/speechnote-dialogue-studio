@@ -367,6 +367,7 @@ def import_human_recording(
 
         utterance.audio_source_kind = "human_recording"
         utterance.human_recording = recording
+        utterance.lab_take = None
         utterance.audio_relative_path = normalized_relative
         utterance.duration_seconds = recording.duration_seconds
         utterance.sha256 = recording.normalized_sha256
@@ -453,6 +454,7 @@ def set_utterance_audio_source(
     if source_kind == previous_kind and not delete_preserved_recording:
         return utterance
 
+    utterance.lab_take = None
     if source_kind == "human_recording":
         utterance.audio_source_kind = "human_recording"
         if recording is None:
@@ -536,6 +538,7 @@ def delete_human_recording(
     if was_active:
         base_provider = project.speaker(utterance.speaker_id).tts_config.provider
         utterance.audio_source_kind = base_provider
+        utterance.lab_take = None
         utterance.audio_relative_path = None
         utterance.duration_seconds = None
         utterance.sha256 = None
@@ -584,6 +587,7 @@ def reuse_human_recording(
         utterance.updated_at = utc_now()
         project.touch()
         raise HumanRecordingError(message)
+    utterance.lab_take = None
     utterance.audio_relative_path = recording.normalized_relative_path
     utterance.duration_seconds = recording.duration_seconds
     utterance.sha256 = recording.normalized_sha256

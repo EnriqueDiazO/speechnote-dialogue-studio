@@ -234,6 +234,7 @@ def build_manifest(
         "created_at": project.created_at,
         "updated_at": project.updated_at,
         "speakers": project_data["speakers"],
+        "voice_profiles": project_data["voice_profiles"],
         "utterances": project_data["utterances"],
         "ready_utterance_ids": ready_ids,
         "pending_utterance_ids": pending_ids,
@@ -336,10 +337,21 @@ def export_project_zip(
                     )
                 )
         if utterance.status != "ready" or not utterance.audio_relative_path:
+            utterance.lab_take = None
             utterance.audio_relative_path = None
             utterance.duration_seconds = None
             utterance.sha256 = None
             continue
+        if take := utterance.lab_take:
+            name = take.relative_path
+            variant = _safe_source(project_dir / name, project_dir)
+            dry = _safe_source(project_dir / utterance.audio_relative_path, project_dir)
+            if sha256_file(variant) != take.sha256 or sha256_file(dry) != take.source_sha256:
+                raise ValueError("El audio de Voice Lab cambió antes de exportar")
+            if name not in sources:
+                sources[name] = variant
+                entries.append(_file_entry(name, "voice-lab", source=variant,
+                                           duration_seconds=utterance.playback_seconds))
         if utterance.audio_source_kind == "human_recording":
             if recording is None or utterance.audio_relative_path != (
                 recording.normalized_relative_path
@@ -352,6 +364,7 @@ def export_project_zip(
         try:
             source = _safe_source(project_dir / utterance.audio_relative_path, project_dir)
         except (OSError, ValueError):
+            utterance.lab_take = None
             utterance.audio_relative_path = None
             utterance.duration_seconds = None
             utterance.sha256 = None

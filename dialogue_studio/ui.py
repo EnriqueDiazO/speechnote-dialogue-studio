@@ -98,6 +98,7 @@ from .service import (
     generate_utterance,
     insert_utterance,
     insert_utterance_after,
+    inspect_utterance_audio,
     move_utterance,
     pending_synthesis_summary,
     prepare_generation_paths,
@@ -587,6 +588,9 @@ def _safe_audio(project_dir: Path, relative: str | None) -> Path | None:
 def _valid_ready_audio(project_dir: Path | None, utterance: Utterance) -> Path | None:
     if project_dir is None:
         return None
+    if utterance.lab_take:
+        result = inspect_utterance_audio(utterance, project_dir)
+        return getattr(result, "path", None)
     candidate = _safe_audio(project_dir, utterance.audio_relative_path)
     if candidate is None:
         return None
@@ -3905,7 +3909,7 @@ def _cached_individual_mp3(
 ) -> Path | None:
     if audio is None:
         return None
-    digest = utterance.sha256
+    digest = utterance.lab_take.sha256 if utterance.lab_take else utterance.sha256
     try:
         candidate = individual_mp3_path(paths.temporary, utterance.utterance_id, digest or "")
     except ValueError:
@@ -4311,8 +4315,8 @@ def _render_utterances(
                     paths,
                     disabled=not utterance_capabilities.can_edit,
                 )
-            if utterance.duration_seconds is not None:
-                st.caption(f"Duración · {utterance.duration_seconds:.2f} s")
+            if utterance.playback_seconds is not None:
+                st.caption(f"Duración · {utterance.playback_seconds:.2f} s")
             if human_recording_text_changed(utterance):
                 st.warning(
                     "El texto cambió después de asociar la grabación. "
@@ -4366,7 +4370,7 @@ def _render_utterances(
                     "Motor: KittenTTS · "
                     f"Modelo: {(provenance.model_id or '').rsplit('/', 1)[-1]} · "
                     f"Voz: {provenance.voice_id or 'sin dato'} · "
-                    f"Duración: {utterance.duration_seconds or 0:.3f} s · "
+                    f"Duración: {utterance.playback_seconds or 0:.3f} s · "
                     f"Audio original: {native_rate} · "
                     f"WAV para maestro: {provenance.sample_rate / 1000:g} kHz · "
                     "Estado: listo"

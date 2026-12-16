@@ -202,9 +202,17 @@ def concatenate_waves(
     segments: list[Path],
     destination: Path,
     pause_ms: int,
+    *,
+    gaps_ms: list[int] | None = None,
 ) -> AudioInfo:
     if not segments:
         raise ValueError("Se necesita al menos una intervención para construir el diálogo")
+    if gaps_ms is None:
+        gaps_ms = [pause_ms] * (len(segments) - 1)
+    if len(gaps_ms) != len(segments) - 1 or any(
+        type(gap) is not int or not 0 <= gap <= 5000 for gap in gaps_ms
+    ):
+        raise ValueError("Se necesita una pausa válida por transición")
     if not 0 <= pause_ms <= 5000:
         raise ValueError("pause_ms debe estar entre 0 y 5000")
     if destination.is_symlink():
@@ -228,8 +236,8 @@ def concatenate_waves(
                     frame_count = source.getnframes()
                     output.writeframes(source.readframes(frame_count))
                     total_frames += frame_count
-                if index < len(segments) - 1 and pause_ms:
-                    silence_frames = pause_sample_count(MASTER_SAMPLE_RATE, pause_ms)
+                if index < len(gaps_ms) and gaps_ms[index]:
+                    silence_frames = pause_sample_count(MASTER_SAMPLE_RATE, gaps_ms[index])
                     output.writeframes(b"\x00" * silence_frames * MASTER_SAMPLE_WIDTH)
                     total_frames += silence_frames
         os.replace(temporary, destination)

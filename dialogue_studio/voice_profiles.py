@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 from .models_support import is_valid_provider_id
 from .tts_types import SamplingOptions
+from .voice_lab.settings import LabSettings
 
 
 def _validate_optional_trait(name: str, value: float | None) -> None:
@@ -127,6 +128,7 @@ class VoiceProfile:
     tags: tuple[str, ...] = ()
     preferred_provider_ids: tuple[str, ...] = ()
     binding: VoiceBinding | None = None
+    lab: LabSettings | None = None
 
     @classmethod
     def create(
@@ -166,6 +168,7 @@ class VoiceProfile:
                 str(value) for value in data.get("preferred_provider_ids", ())
             ),
             binding=VoiceBinding.from_dict(data.get("binding")),
+            lab=LabSettings.from_dict(data.get("lab")),
         )
 
     def validate(self) -> None:

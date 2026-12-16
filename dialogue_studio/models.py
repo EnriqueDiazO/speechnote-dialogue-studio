@@ -513,6 +513,35 @@ class UtteranceVideo:
         validate_color(self.color)
 
 
+@dataclass(frozen=True)
+class LabTake:
+    source_sha256: str
+    sha256: str
+    frames: int
+    recipe: dict[str, Any]
+
+    def __post_init__(self):
+        for digest in (self.source_sha256, self.sha256):
+            if not isinstance(digest, str):
+                raise ValueError("Huella de Voice Lab inválida")
+            _validate_sha256(digest, "Voice Lab")
+        if type(self.frames) is not int or self.frames <= 0 or not isinstance(self.recipe, dict):
+            raise ValueError("Variante de Voice Lab inválida")
+
+    @property
+    def relative_path(self) -> str:
+        return f"audio/voice-lab/{self.sha256}.wav"
+
+    @classmethod
+    def from_dict(cls, data):
+        if data is None:
+            return None
+        try:
+            return cls(**data)
+        except TypeError as exc:
+            raise ValueError("Variante de Voice Lab inválida") from exc
+
+
 @dataclass
 class Utterance:
     utterance_id: str
@@ -551,6 +580,17 @@ class Utterance:
     video_background_color: str | None = None
     video_show_name: bool | None = None
     video_show_subtitle: bool | None = None
+    lab_take: LabTake | None = None
+    pause_after_ms: int | None = None
+
+    def gap_ms(self, default: int) -> int:
+        return default if self.pause_after_ms is None else self.pause_after_ms
+
+    @property
+    def playback_seconds(self) -> float | None:
+        from .audio import MASTER_SAMPLE_RATE
+
+        return self.lab_take.frames / MASTER_SAMPLE_RATE if self.lab_take else self.duration_seconds
 
     @classmethod
     def create(cls, order: int, speaker_id: str, text: str = "") -> Utterance:
@@ -562,6 +602,7 @@ class Utterance:
         values = {key: value for key, value in data.items() if key in fields}
         if "text" not in values and "written_text" in data:
             values["text"] = str(data["written_text"])
+        values["lab_take"] = LabTake.from_dict(data.get("lab_take"))
         values["tts_override"] = UtteranceTTSOverride.from_dict(data.get("tts_override"))
         values["human_recording"] = HumanRecording.from_dict(data.get("human_recording"))
         values["synthesis_provenance"] = SynthesisProvenance.from_dict(
@@ -589,6 +630,10 @@ class Utterance:
             raise ValueError(f"Estado de intervención desconocido: {self.status}")
         if self.duration_seconds is not None and self.duration_seconds < 0:
             raise ValueError("La duración no puede ser negativa")
+        if self.pause_after_ms is not None and (
+            type(self.pause_after_ms) is not int or not 0 <= self.pause_after_ms <= 5000
+        ):
+            raise ValueError("Pausa de intervención inválida")
         validate_relative_path(self.audio_relative_path)
         if not is_valid_audio_source_kind(self.audio_source_kind):
             raise ValueError(f"Origen de audio desconocido: {self.audio_source_kind}")
@@ -770,6 +815,9 @@ class DialogueProject:
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        for profile in data["voice_profiles"]:
+            if profile["lab"] is None:
+                profile.pop("lab")
         for speaker in data["speakers"]:
             tts = speaker.get("tts")
             if isinstance(tts, dict) and tts.get("instruction_text") is None:
@@ -816,6 +864,8 @@ class DialogueProject:
                 "video_background_color",
                 "video_show_name",
                 "video_show_subtitle",
+                "lab_take",
+                "pause_after_ms",
             ):
                 if utterance.get(key) is None:
                     utterance.pop(key, None)
