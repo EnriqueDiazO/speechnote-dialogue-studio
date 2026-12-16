@@ -12,6 +12,7 @@ from .service import (
     DialogueAudioUnavailableError,
     ResolvedDialogueAudio,
     resolve_dialogue_audio,
+    time_dialogue_audio,
 )
 
 
@@ -23,10 +24,7 @@ class SRTExportUnavailableError(ValueError):
         details = "\n".join(
             f"- Intervención {item.intervention_number} — {item.reason}" for item in issues
         )
-        super().__init__(
-            "No se puede exportar el SRT todavía.\n\n"
-            f"Falta audio en:\n{details}"
-        )
+        super().__init__(f"No se puede exportar el SRT todavía.\n\nFalta audio en:\n{details}")
 
 
 @dataclass(frozen=True)
@@ -76,17 +74,10 @@ def build_srt_timeline(
 
     if len(segments) != len(project.utterances):
         raise ValueError("La línea temporal necesita audio para cada intervención")
-    sample_rates = {segment.sample_rate for segment in segments}
-    if len(sample_rates) != 1:
-        raise ValueError("Todos los segmentos del diálogo deben usar la misma frecuencia")
-    sample_rate = next(iter(sample_rates))
-    pause_frames = round(sample_rate * project.pause_ms / 1_000)
-    cursor_frames = 0
     cues: list[SRTCue] = []
-    for cue_number, segment in enumerate(segments, start=1):
-        utterance = segment.utterance
-        start_frames = cursor_frames
-        end_frames = start_frames + segment.frame_count
+    for cue_number, span in enumerate(time_dialogue_audio(segments, project.pause_ms), start=1):
+        utterance = span.segment.utterance
+        sample_rate = span.segment.sample_rate
         cues.append(
             SRTCue(
                 cue_number=cue_number,
@@ -94,13 +85,10 @@ def build_srt_timeline(
                 intervention_name=None,
                 speaker=project.speaker(utterance.speaker_id).name,
                 text=_normalize_cue_text(utterance.text),
-                start_ms=_frames_to_milliseconds(start_frames, sample_rate),
-                end_ms=_frames_to_milliseconds(end_frames, sample_rate),
+                start_ms=_frames_to_milliseconds(span.start_sample, sample_rate),
+                end_ms=_frames_to_milliseconds(span.end_sample, sample_rate),
             )
         )
-        cursor_frames = end_frames
-        if cue_number < len(segments):
-            cursor_frames += pause_frames
     return tuple(cues)
 
 
@@ -116,8 +104,7 @@ def serialize_srt(cues: tuple[SRTCue, ...]) -> str:
             "\n".join(
                 (
                     str(cue.cue_number),
-                    f"{format_srt_timestamp(cue.start_ms)} --> "
-                    f"{format_srt_timestamp(cue.end_ms)}",
+                    f"{format_srt_timestamp(cue.start_ms)} --> {format_srt_timestamp(cue.end_ms)}",
                     heading,
                     cue.speaker,
                     cue.text,

@@ -10,6 +10,13 @@ from uuid import UUID, uuid4
 
 from .models_support import is_valid_provider_id
 from .pronunciation import PronunciationProfile, PronunciationRule
+from .video_models import (
+    WAVE_STYLES,
+    VideoSettings,
+    WaveOverride,
+    validate_color,
+    visual_defaults_from_legacy,
+)
 from .voice_profiles import VoiceProfile
 
 SCHEMA_VERSION = 4
@@ -19,9 +26,11 @@ RECOVERABLE_SYNTHESIS_MESSAGE = (
 )
 # These remain the built-in choices, while persistence accepts any stable registry ID.
 TTSProvider = str
-TTS_PROVIDERS = {"speechnote", "qwen"}
+TTS_PROVIDERS = {"speechnote", "qwen", "kitten"}
 AudioSourceKind = str
-AUDIO_SOURCE_KINDS = {"speechnote", "qwen", "human_recording"}
+AUDIO_SOURCE_KINDS = {"speechnote", "qwen", "kitten", "human_recording"}
+
+
 def is_valid_audio_source_kind(source_kind: str) -> bool:
     return source_kind == "human_recording" or is_valid_provider_id(source_kind)
 
@@ -40,6 +49,8 @@ class SpeakerTTSConfig:
     language: str = "auto"
     generation_options: dict[str, int | float] = field(default_factory=dict)
     instruction_text: str | None = None
+    model_id: str | None = None
+    speed: float | None = None
 
     @classmethod
     def from_dict(
@@ -64,6 +75,8 @@ class SpeakerTTSConfig:
             instruction_text=(
                 str(data["instruction_text"]) if data.get("instruction_text") else None
             ),
+            model_id=(str(data["model_id"]) if data.get("model_id") else None),
+            speed=(float(data["speed"]) if data.get("speed") is not None else None),
         )
 
     def validate(self) -> None:
@@ -71,9 +84,15 @@ class SpeakerTTSConfig:
             raise ValueError(f"Identificador de proveedor TTS no válido: {self.provider}")
         if not self.language.strip():
             raise ValueError("La configuración TTS necesita un idioma")
+        if self.model_id is not None and not self.model_id.strip():
+            raise ValueError("El modelo TTS no puede estar vacío")
+        if self.speed is not None and not 0.5 <= self.speed <= 2.0:
+            raise ValueError("La velocidad TTS debe estar entre 0,5 y 2,0")
         for name, value in self.generation_options.items():
-            if not isinstance(name, str) or isinstance(value, bool) or not isinstance(
-                value, (int, float)
+            if (
+                not isinstance(name, str)
+                or isinstance(value, bool)
+                or not isinstance(value, (int, float))
             ):
                 raise ValueError("Las opciones TTS deben ser valores numéricos")
 
@@ -85,6 +104,8 @@ class UtteranceTTSOverride:
     language: str | None = None
     generation_options: dict[str, int | float] = field(default_factory=dict)
     instruction_text: str | None = None
+    model_id: str | None = None
+    speed: float | None = None
 
     @classmethod
     def from_dict(cls, data: object) -> UtteranceTTSOverride | None:
@@ -98,6 +119,8 @@ class UtteranceTTSOverride:
             instruction_text=(
                 str(data["instruction_text"]) if data.get("instruction_text") else None
             ),
+            model_id=(str(data["model_id"]) if data.get("model_id") else None),
+            speed=(float(data["speed"]) if data.get("speed") is not None else None),
         )
         return None if override.is_empty else override
 
@@ -110,6 +133,8 @@ class UtteranceTTSOverride:
                 self.language,
                 self.generation_options,
                 self.instruction_text,
+                self.model_id,
+                self.speed,
             )
         )
 
@@ -118,11 +143,17 @@ class UtteranceTTSOverride:
             raise ValueError(f"Identificador de proveedor TTS no válido: {self.provider}")
         if self.voice_id is not None and not self.voice_id.strip():
             raise ValueError("El override de voz no puede estar vacío")
+        if self.model_id is not None and not self.model_id.strip():
+            raise ValueError("El override de modelo no puede estar vacío")
+        if self.speed is not None and not 0.5 <= self.speed <= 2.0:
+            raise ValueError("La velocidad TTS debe estar entre 0,5 y 2,0")
         if self.language is not None and not self.language.strip():
             raise ValueError("El override de idioma no puede estar vacío")
         for name, value in self.generation_options.items():
-            if not isinstance(name, str) or isinstance(value, bool) or not isinstance(
-                value, (int, float)
+            if (
+                not isinstance(name, str)
+                or isinstance(value, bool)
+                or not isinstance(value, (int, float))
             ):
                 raise ValueError("Las opciones TTS deben ser valores numéricos")
 
@@ -194,9 +225,7 @@ class SynthesisProvenance:
             pitch=float(data["pitch"]) if data.get("pitch") is not None else None,
             emotion=str(data["emotion"]) if data.get("emotion") is not None else None,
             instruction_text=(
-                str(data["instruction_text"])
-                if data.get("instruction_text") is not None
-                else None
+                str(data["instruction_text"]) if data.get("instruction_text") is not None else None
             ),
             sampling_options=dict(data.get("sampling_options", {})),
             provider_options=dict(data.get("provider_options", {})),
@@ -228,8 +257,10 @@ class SynthesisProvenance:
         if self.duration_seconds <= 0:
             raise ValueError("Provenance necesita una duración positiva")
         for name, value in self.sampling_options.items():
-            if not isinstance(name, str) or isinstance(value, bool) or not isinstance(
-                value, (int, float)
+            if (
+                not isinstance(name, str)
+                or isinstance(value, bool)
+                or not isinstance(value, (int, float))
             ):
                 raise ValueError("Sampling de provenance no válido")
         canonicalize_identity_value(self.provider_options)
@@ -254,15 +285,11 @@ class LastSynthesisAttempt:
             status=str(data.get("status", "")),
             attempted_at=str(data.get("attempted_at", "")),
             synthesis_key=(
-                str(data["synthesis_key"])
-                if data.get("synthesis_key") is not None
-                else None
+                str(data["synthesis_key"]) if data.get("synthesis_key") is not None else None
             ),
             cache_status=str(data.get("cache_status", "")),
             error_code=str(data["error_code"]) if data.get("error_code") else None,
-            error_message=(
-                str(data["error_message"]) if data.get("error_message") else None
-            ),
+            error_message=(str(data["error_message"]) if data.get("error_message") else None),
         )
 
     def validate(self) -> None:
@@ -371,6 +398,10 @@ class SpeakerProfile:
     enabled: bool = True
     tts: SpeakerTTSConfig | None = None
     voice_profile_id: str | None = None
+    visual_color: str = "#2196F3"
+    video_background_color: str | None = None
+    default_video_relative_path: str | None = None
+    wave_override: WaveOverride | None = None
 
     @classmethod
     def create(
@@ -387,7 +418,16 @@ class SpeakerProfile:
             voice_id=model_id,
             voice_label=model_label,
         )
-        return cls(new_id(), name.strip(), model_id, model_label, color_key, True, config)
+        return cls(
+            new_id(),
+            name.strip(),
+            model_id,
+            model_label,
+            color_key,
+            True,
+            config,
+            visual_color=visual_defaults_from_legacy(color_key),
+        )
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SpeakerProfile:
@@ -406,10 +446,17 @@ class SpeakerProfile:
                 legacy_voice_label=model_label,
             ),
             voice_profile_id=(
-                str(data["voice_profile_id"])
-                if data.get("voice_profile_id") is not None
-                else None
+                str(data["voice_profile_id"]) if data.get("voice_profile_id") is not None else None
             ),
+            visual_color=str(
+                data.get(
+                    "visual_color",
+                    visual_defaults_from_legacy(str(data.get("color_key", "accent"))),
+                )
+            ),
+            default_video_relative_path=data.get("default_video_relative_path"),
+            video_background_color=data.get("video_background_color"),
+            wave_override=WaveOverride.from_dict(data.get("wave_override")),
         )
 
     @property
@@ -429,6 +476,41 @@ class SpeakerProfile:
         if self.voice_profile_id is not None:
             _valid_uuid(self.voice_profile_id, "voice_profile_id")
         self.tts_config.validate()
+        validate_color(self.visual_color)
+        if self.video_background_color is not None:
+            validate_color(self.video_background_color)
+        validate_relative_path(self.default_video_relative_path)
+        if self.wave_override is not None:
+            self.wave_override.validate()
+
+
+@dataclass(frozen=True)
+class UtteranceVideo:
+    """An individual export and the revisions of its WAV and visual settings."""
+
+    relative_path: str
+    source_audio_version: str
+    visual_version: str
+    style: str
+    color: str
+
+    @classmethod
+    def from_dict(cls, data: object) -> UtteranceVideo | None:
+        if not isinstance(data, dict):
+            return None
+        return cls(**{name: data.get(name, "") for name in cls.__dataclass_fields__})
+
+    def validate(self, *, extension: str = ".mp4") -> None:
+        validate_relative_path(self.relative_path)
+        if not self.relative_path.startswith("exports/") or not self.relative_path.endswith(
+            extension
+        ):
+            raise ValueError(f"El video individual {extension} debe estar dentro de exports/")
+        _validate_sha256(self.source_audio_version, "source_audio_version")
+        _validate_sha256(self.visual_version, "visual_version")
+        if self.style not in WAVE_STYLES:
+            raise ValueError("Estilo de video desconocido")
+        validate_color(self.color)
 
 
 @dataclass
@@ -460,6 +542,15 @@ class Utterance:
     human_recording: HumanRecording | None = None
     synthesis_provenance: SynthesisProvenance | None = None
     last_synthesis_attempt: LastSynthesisAttempt | None = None
+    video_mode: str = "speaker"
+    video_relative_path: str | None = None
+    wave_override: WaveOverride | None = None
+    approved_audio_sha256: str | None = None
+    video: UtteranceVideo | None = None
+    video_webm: UtteranceVideo | None = None
+    video_background_color: str | None = None
+    video_show_name: bool | None = None
+    video_show_subtitle: bool | None = None
 
     @classmethod
     def create(cls, order: int, speaker_id: str, text: str = "") -> Utterance:
@@ -479,6 +570,9 @@ class Utterance:
         values["last_synthesis_attempt"] = LastSynthesisAttempt.from_dict(
             data.get("last_synthesis_attempt")
         )
+        values["wave_override"] = WaveOverride.from_dict(data.get("wave_override"))
+        values["video"] = UtteranceVideo.from_dict(data.get("video"))
+        values["video_webm"] = UtteranceVideo.from_dict(data.get("video_webm"))
         values["utterance_rules"] = [
             PronunciationRule.from_dict(item, expected_scope="utterance")
             for item in data.get("utterance_rules", [])
@@ -511,6 +605,24 @@ class Utterance:
             self.synthesis_provenance.validate()
         if self.last_synthesis_attempt is not None:
             self.last_synthesis_attempt.validate()
+        if self.video_mode not in {"speaker", "custom", "none"}:
+            raise ValueError("Modo de video de intervención no válido")
+        validate_relative_path(self.video_relative_path)
+        if self.video_mode == "custom" and not self.video_relative_path:
+            raise ValueError("La intervención necesita un video propio")
+        if self.wave_override is not None:
+            self.wave_override.validate()
+        if self.approved_audio_sha256 is not None:
+            _validate_sha256(self.approved_audio_sha256, "approved_audio_sha256")
+        if self.video is not None:
+            self.video.validate()
+        if self.video_webm is not None:
+            self.video_webm.validate(extension=".webm")
+        if self.video_background_color is not None:
+            validate_color(self.video_background_color)
+        for value in (self.video_show_name, self.video_show_subtitle):
+            if value is not None and not isinstance(value, bool):
+                raise ValueError("La visibilidad de título y subtítulo debe ser booleana")
         for rule in self.utterance_rules:
             rule.validate()
             if rule.scope != "utterance":
@@ -541,11 +653,10 @@ class DialogueProject:
     utterances: list[Utterance]
     created_at: str
     updated_at: str
-    pronunciation_profile: PronunciationProfile = field(
-        default_factory=PronunciationProfile
-    )
+    pronunciation_profile: PronunciationProfile = field(default_factory=PronunciationProfile)
     pronunciation_rules: list[PronunciationRule] = field(default_factory=list)
     voice_profiles: list[VoiceProfile] = field(default_factory=list)
+    video_settings: VideoSettings = field(default_factory=VideoSettings)
 
     @classmethod
     def new(cls, title: str = "Diálogo sin título") -> DialogueProject:
@@ -610,7 +721,8 @@ class DialogueProject:
                 f"{version}; esta versión admite hasta {SCHEMA_VERSION}"
             )
         speakers = [SpeakerProfile.from_dict(item) for item in data.get("speakers", [])]
-        utterances = [Utterance.from_dict(item) for item in data.get("utterances", [])]
+        raw_utterances = data.get("utterances", [])
+        utterances = [Utterance.from_dict(item) for item in raw_utterances]
         project = cls(
             schema_version=SCHEMA_VERSION,
             project_id=data["project_id"],
@@ -636,9 +748,10 @@ class DialogueProject:
                 for item in data.get("voice_profiles", [])
                 if isinstance(item, dict)
             ],
+            video_settings=VideoSettings.from_dict(data.get("video_settings")),
         )
-        if version < 2:
-            for utterance in project.utterances:
+        for utterance, raw in zip(utterances, raw_utterances, strict=True):
+            if "audio_source_kind" not in raw:
                 utterance.audio_source_kind = effective_tts_config(project, utterance).provider
         if version < 3:
             for utterance in project.utterances:
@@ -661,15 +774,30 @@ class DialogueProject:
             tts = speaker.get("tts")
             if isinstance(tts, dict) and tts.get("instruction_text") is None:
                 tts.pop("instruction_text", None)
+            if isinstance(tts, dict) and tts.get("model_id") is None:
+                tts.pop("model_id", None)
+            if isinstance(tts, dict) and tts.get("speed") is None:
+                tts.pop("speed", None)
             if speaker.get("voice_profile_id") is None:
                 speaker.pop("voice_profile_id", None)
+            if speaker.get("wave_override") is None:
+                speaker.pop("wave_override", None)
+            if speaker.get("video_background_color") is None:
+                speaker.pop("video_background_color", None)
         for utterance in data["utterances"]:
             utterance["written_text"] = utterance["text"]
             override = utterance.get("tts_override")
             if override is None:
                 utterance.pop("tts_override", None)
             elif isinstance(override, dict):
-                for key in ("provider", "voice_id", "language", "instruction_text"):
+                for key in (
+                    "provider",
+                    "voice_id",
+                    "language",
+                    "instruction_text",
+                    "model_id",
+                    "speed",
+                ):
                     if override.get(key) is None:
                         override.pop(key, None)
                 if not override.get("generation_options"):
@@ -680,6 +808,17 @@ class DialogueProject:
                 utterance.pop("synthesis_provenance", None)
             if utterance.get("last_synthesis_attempt") is None:
                 utterance.pop("last_synthesis_attempt", None)
+            for key in (
+                "wave_override",
+                "approved_audio_sha256",
+                "video",
+                "video_webm",
+                "video_background_color",
+                "video_show_name",
+                "video_show_subtitle",
+            ):
+                if utterance.get(key) is None:
+                    utterance.pop(key, None)
         return data
 
     def touch(self) -> None:
@@ -737,28 +876,29 @@ class DialogueProject:
             rule.validate()
             if rule.scope != "project":
                 raise ValueError("Las reglas del proyecto necesitan alcance project")
+        self.video_settings.validate()
         if require_utterance and not self.utterances:
             raise ValueError("Se necesita al menos una intervención para exportar")
 
 
-def effective_tts_config(
-    project: DialogueProject, utterance: Utterance
-) -> SpeakerTTSConfig:
+def effective_tts_config(project: DialogueProject, utterance: Utterance) -> SpeakerTTSConfig:
     """Resolve a durable character configuration plus an optional utterance override."""
     speaker = project.speaker(utterance.speaker_id)
-    base = effective_speaker_tts_config(project, speaker)
     override = utterance.tts_override
+    base = effective_speaker_tts_config(
+        project, speaker, provider_id=override.provider if override else None
+    )
     if override is None:
         return base
     options = dict(base.generation_options)
     options.update(override.generation_options)
     return SpeakerTTSConfig(
         provider=override.provider or base.provider,
+        model_id=override.model_id or base.model_id,
+        speed=override.speed if override.speed is not None else base.speed,
         voice_id=override.voice_id or base.voice_id,
         voice_label=(
-            override.voice_id.replace("_", " ").title()
-            if override.voice_id
-            else base.voice_label
+            override.voice_id.replace("_", " ").title() if override.voice_id else base.voice_label
         ),
         language=override.language or base.language,
         generation_options=options,
@@ -773,8 +913,10 @@ def effective_tts_config(
 def effective_speaker_tts_config(
     project: DialogueProject,
     speaker: SpeakerProfile,
+    *,
+    provider_id: str | None = None,
 ) -> SpeakerTTSConfig:
-    """Expose a compatibility view of direct config or an assigned profile binding."""
+    """Use the assigned profile or direct settings for the requested provider."""
 
     base = speaker.tts_config
     if speaker.voice_profile_id is not None:
@@ -782,19 +924,26 @@ def effective_speaker_tts_config(
         binding = profile.binding
         if binding is None:
             raise ValueError("El perfil asignado no tiene un binding explícito")
-        selection_id = binding.model_id or binding.voice_id or ""
-        base = SpeakerTTSConfig(
-            provider=binding.provider_id,
-            voice_id=selection_id,
-            voice_label=selection_id,
-            language=binding.language or "auto",
-            generation_options=(
-                binding.sampling.to_dict() if binding.sampling is not None else {}
-            ),
-            instruction_text=binding.instruction_text,
-        )
+        if provider_id is None or binding.provider_id == provider_id:
+            selection_id = binding.voice_id or binding.model_id or ""
+            base = SpeakerTTSConfig(
+                provider=binding.provider_id,
+                model_id=binding.model_id if binding.provider_id == "kitten" else None,
+                speed=binding.speed,
+                voice_id=selection_id,
+                voice_label=selection_id,
+                language=binding.language or "auto",
+                generation_options=(
+                    binding.sampling.to_dict() if binding.sampling is not None else {}
+                ),
+                instruction_text=binding.instruction_text,
+            )
+    if provider_id is not None and base.provider != provider_id:
+        return SpeakerTTSConfig(provider=provider_id)
     return SpeakerTTSConfig(
         provider=base.provider,
+        model_id=base.model_id,
+        speed=base.speed,
         voice_id=base.voice_id,
         voice_label=base.voice_label,
         language=base.language,

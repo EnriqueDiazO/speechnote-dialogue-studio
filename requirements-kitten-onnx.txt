@@ -1,0 +1,9 @@
+# Direct dependencies verified for kittenml 0.9.8 with the ONNX CPU nano backend.
+# Install kittenml==0.9.8 separately with --no-deps; see the install script.
+espeakng-loader==0.2.4
+huggingface_hub==1.33.0
+num2words==0.5.14
+numpy==2.2.6
+onnxruntime==1.23.2
+phonemizer==3.6.0
+soundfile==0.14.0

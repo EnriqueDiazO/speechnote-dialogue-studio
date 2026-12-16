@@ -194,6 +194,10 @@ def normalize_audio(
         temporary.unlink(missing_ok=True)
 
 
+def pause_sample_count(sample_rate: int, pause_ms: int) -> int:
+    return round(sample_rate * pause_ms / 1000)
+
+
 def concatenate_waves(
     segments: list[Path],
     destination: Path,
@@ -225,7 +229,7 @@ def concatenate_waves(
                     output.writeframes(source.readframes(frame_count))
                     total_frames += frame_count
                 if index < len(segments) - 1 and pause_ms:
-                    silence_frames = round(MASTER_SAMPLE_RATE * pause_ms / 1000)
+                    silence_frames = pause_sample_count(MASTER_SAMPLE_RATE, pause_ms)
                     output.writeframes(b"\x00" * silence_frames * MASTER_SAMPLE_WIDTH)
                     total_frames += silence_frames
         os.replace(temporary, destination)

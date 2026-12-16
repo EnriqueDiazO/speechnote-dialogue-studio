@@ -18,6 +18,7 @@ from .base import (
     TTSProvider,
     TTSVoiceInfo,
 )
+from .kitten_provider import KittenProvider
 from .qwen_provider import QwenProvider, QwenSynthesizer
 from .registry import ProviderRegistry, UnknownProviderError
 from .speechnote_provider import SpeechNoteProvider, SpeechNoteSynthesizer
@@ -29,7 +30,7 @@ def create_provider_registry(
     speechnote_synthesizer: SpeechNoteSynthesizer | None = None,
     qwen_synthesizer: QwenSynthesizer | None = None,
 ) -> ProviderRegistry:
-    """Register the recommended local provider first, then the optional Qwen backend."""
+    """Register Speech Note, Qwen and KittenTTS without implicit fallback."""
 
     speech = (
         SpeechNoteProvider(controlled_root)
@@ -45,7 +46,7 @@ def create_provider_registry(
             discover_backend=False,
         )
     )
-    return ProviderRegistry((speech, qwen))
+    return ProviderRegistry((speech, qwen, KittenProvider(controlled_root)))
 
 
 __all__ = [
@@ -56,6 +57,7 @@ __all__ = [
     "ProviderState",
     "ProviderStatus",
     "QwenProvider",
+    "KittenProvider",
     "SamplingOptions",
     "SpeechNoteProvider",
     "SynthesisRequest",

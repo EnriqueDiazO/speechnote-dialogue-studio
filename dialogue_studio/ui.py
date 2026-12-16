@@ -41,6 +41,12 @@ from .human_recordings import (
     reuse_human_recording,
     set_utterance_audio_source,
 )
+from .kitten_client import (
+    DEFAULT_KITTEN_MODEL,
+    KITTEN_MODELS,
+    KittenBackendManager,
+    KittenClientError,
+)
 from .lifecycle import UtteranceLifecycle
 from .models import (
     DialogueProject,
@@ -48,10 +54,11 @@ from .models import (
     SpeakerTTSConfig,
     Utterance,
     UtteranceTTSOverride,
+    UtteranceVideo,
     effective_speaker_tts_config,
     effective_tts_config,
 )
-from .paths import AppPaths
+from .paths import AppPaths, safe_write_path
 from .pronunciation.import_export import (
     GlobalPronunciationStore,
     PendingTermStore,
@@ -130,8 +137,21 @@ from .tts import (
     TTSVoiceInfo,
     create_provider_registry,
 )
+from .video_assets import import_video_bytes, resolve_video_path, video_poster
+from .video_models import (
+    BACKGROUND_TYPES,
+    WAVE_STYLE_LABELS,
+    WAVE_STYLES,
+    TextOverlaySettings,
+    VideoSettings,
+    WaveOptions,
+    WaveOverride,
+)
+from .video_render import build_dialogue_video, build_utterance_video, render_utterance_preview
+from .video_timeline import resolve_wave, utterance_background_color, visual_version
 from .voice_profiles import VoiceBinding, VoiceProfile, VoiceTraits
 from .voice_resolver import validate_binding_capabilities
+from .wave_visualization import synthetic_preview_gif
 
 COLORS = {
     "professor": "#D1A65A",
@@ -149,7 +169,14 @@ STATUS_LABELS = {
     UtteranceLifecycle.HUMAN: "● HUMAN",
     UtteranceLifecycle.MISSING: "⚠ MISSING",
 }
-HUMAN_RECORDING_LABEL = "Grabación humana"
+AUDIO_SOURCE_LABELS = {
+    "human_recording": "Grabación humana",
+    "qwen": "Qwen3-TTS",
+    "kitten": "KittenTTS",
+}
+KITTEN_UNAVAILABLE_MESSAGE = (
+    "KittenTTS no está disponible. Inicia el servicio o ejecuta `make run`."
+)
 
 
 @dataclass(frozen=True)
@@ -170,10 +197,7 @@ class ProjectCapabilities:
 
     def provider_requires_selection(self, provider_id: str) -> bool:
         capabilities = self.provider_capabilities.get(provider_id)
-        return bool(
-            capabilities
-            and (capabilities.model_selection or capabilities.voice_selection)
-        )
+        return bool(capabilities and (capabilities.model_selection or capabilities.voice_selection))
 
 
 @dataclass(frozen=True)
@@ -266,9 +290,7 @@ def system_diagnostics() -> dict[str, object]:
             capabilities = provider.get_capabilities(status.active_model_id)
             models = provider.list_models() if capabilities.model_selection else ()
             voices = (
-                provider.list_voices(status.active_model_id)
-                if capabilities.voice_selection
-                else ()
+                provider.list_voices(status.active_model_id) if capabilities.voice_selection else ()
             )
             languages = (
                 provider.list_languages(status.active_model_id)
@@ -393,12 +415,8 @@ def _provider_diagnostics(
 
 def _provider_labels(diagnostics: dict[str, object]) -> dict[str, str]:
     raw = diagnostics.get("provider_labels")
-    labels = (
-        {str(key): str(value) for key, value in raw.items()}
-        if isinstance(raw, dict)
-        else {}
-    )
-    defaults = {"speechnote": "Speech Note", "qwen": "Qwen3-TTS"}
+    labels = {str(key): str(value) for key, value in raw.items()} if isinstance(raw, dict) else {}
+    defaults = {"speechnote": "Speech Note", "qwen": "Qwen3-TTS", "kitten": "KittenTTS"}
     return {
         provider_id: labels.get(provider_id, defaults.get(provider_id, provider_id))
         for provider_id in _provider_diagnostics(diagnostics)
@@ -424,6 +442,7 @@ def _apply_project_widget_reset() -> None:
         "dialogue-script-",
         "pronunciation-project-",
         "utterance-pronunciation-",
+        "video-",
     )
     for key in list(st.session_state):
         if key.startswith(prefixes):
@@ -445,6 +464,7 @@ def _init_state() -> tuple[AppPaths, ProjectStore]:
         st.session_state.master_wav = None
         st.session_state.master_mp3 = None
         st.session_state.project_zip = None
+        st.session_state.video_mp4 = None
         st.session_state.preview_voice = None
         st.session_state.external_actions_enabled = None
         st.session_state.session_token = uuid4().hex
@@ -455,6 +475,19 @@ def _init_state() -> tuple[AppPaths, ProjectStore]:
         st.session_state.qwen_session_confirmed = False
         st.session_state.qwen_cpu_emergency_confirmed = False
         st.session_state.last_pending_batch_result = None
+    else:
+        current = st.session_state.project
+        # Streamlit can reload model modules while keeping live objects and unsaved edits.
+        if (
+            type(current) is not DialogueProject
+            or type(getattr(current, "video_settings", None)) is not VideoSettings
+            or not isinstance(
+                getattr(current.video_settings, "name_layout", None), TextOverlaySettings
+            )
+            or any(type(item) is not Utterance for item in current.utterances)
+            or any(type(item) is not SpeakerProfile for item in current.speakers)
+        ):
+            st.session_state.project = DialogueProject.from_dict(current.to_dict())
     # ``busy`` existed in v0.1 and could survive an interrupted Streamlit run forever.
     # It is not evidence of a real process-local synthesis and is safe to migrate away.
     st.session_state.pop("busy", None)
@@ -476,6 +509,12 @@ def _init_state() -> tuple[AppPaths, ProjectStore]:
         st.session_state.qwen_cpu_emergency_confirmed = False
     if "last_pending_batch_result" not in st.session_state:
         st.session_state.last_pending_batch_result = None
+    if "video_mp4" not in st.session_state:
+        st.session_state.video_mp4 = None
+    if "video_webm" not in st.session_state:
+        st.session_state.video_webm = None
+    if "video_preview" not in st.session_state:
+        st.session_state.video_preview = None
     if "global_pronunciation_rules" not in st.session_state:
         loaded_dictionary = GlobalPronunciationStore(paths).load()
         st.session_state.global_pronunciation_rules = list(loaded_dictionary.rules)
@@ -503,6 +542,9 @@ def _reset_artifacts() -> None:
     st.session_state.master_wav = None
     st.session_state.master_mp3 = None
     st.session_state.project_zip = None
+    st.session_state.video_mp4 = None
+    st.session_state.video_webm = None
+    st.session_state.video_preview = None
 
 
 def _ensure_saved(
@@ -519,7 +561,7 @@ def _ensure_saved(
         sync_directory_name=sync_directory_name,
     )
     if previous is not None and previous != directory:
-        for key in ("master_wav", "master_mp3", "project_zip"):
+        for key in ("master_wav", "master_mp3", "project_zip", "video_mp4", "video_webm"):
             value = st.session_state.get(key)
             if not value:
                 continue
@@ -575,11 +617,7 @@ def _derived_lifecycle(
         project_dir,
         registry,
         global_rules=st.session_state.global_pronunciation_rules,
-        execution_mode=(
-            "cpu"
-            if st.session_state.get("qwen_cpu_emergency_confirmed")
-            else "cuda"
-        ),
+        execution_mode=("cpu" if st.session_state.get("qwen_cpu_emergency_confirmed") else "cuda"),
         capabilities=detail.capabilities if detail is not None else None,
     )
 
@@ -593,6 +631,19 @@ def _utterance_capabilities(
     audio = _valid_ready_audio(project_dir, utterance)
     tts = effective_tts_config(project, utterance)
     provider_available = capabilities.provider_available(tts.provider)
+    kitten_selection_valid = True
+    if tts.provider == "kitten" and provider_available:
+        from .tts.kitten_provider import KittenProvider
+
+        kitten_selection_valid = (
+            tts.model_id in KITTEN_MODELS
+            and tts.language == "es"
+            and tts.voice_id
+            in {
+                voice.voice_id
+                for voice in KittenProvider(AppPaths.discover().root).list_voices(tts.model_id)
+            }
+        )
     return (
         UtteranceCapabilities(
             can_edit=(
@@ -602,11 +653,11 @@ def _utterance_capabilities(
             can_synthesize=(
                 capabilities.can_synthesize
                 and provider_available
+                and kitten_selection_valid
                 and utterance.audio_source_kind != "human_recording"
                 and bool(utterance.text.strip())
                 and (
-                    bool(tts.voice_id)
-                    or not capabilities.provider_requires_selection(tts.provider)
+                    bool(tts.voice_id) or not capabilities.provider_requires_selection(tts.provider)
                 )
             ),
             can_play=audio is not None,
@@ -651,10 +702,7 @@ def _project_capabilities(
                 utterance.audio_source_kind == "human_recording"
                 and utterance.human_recording is not None
             )
-            or (
-                utterance.status == "ready"
-                and utterance.synthesis_provenance is not None
-            )
+            or (utterance.status == "ready" and utterance.synthesis_provenance is not None)
         )
         for utterance in project.utterances
     ]
@@ -723,6 +771,49 @@ def _render_sidebar(
         if st.button("Actualizar proveedores TTS", use_container_width=True):
             _clear_diagnostics_cache()
             st.rerun()
+        with st.expander("KittenTTS · CPU", expanded=False):
+            kitten_manager = KittenBackendManager(paths.root)
+            kitten_status = provider_details.get("kitten")
+            is_ready = bool(kitten_status and kitten_status.status.available)
+            state = kitten_status.status.state if kitten_status else ProviderState.NOT_INSTALLED
+            st.write(
+                {
+                    ProviderState.AVAILABLE: "● Modelo cargado · listo",
+                    ProviderState.NOT_RUNNING: "○ Servicio detenido",
+                    ProviderState.NOT_INSTALLED: "○ KittenTTS no disponible",
+                    ProviderState.BUSY: "◐ Cargando o generando",
+                    ProviderState.ERROR: "● Error del modelo",
+                    ProviderState.MISCONFIGURED: "● Servicio no reconocido",
+                    ProviderState.UNAVAILABLE: "○ No disponible",
+                }[state]
+            )
+            if is_ready:
+                st.caption("Modelo local cargado para CPU; síntesis sin conexión a la nube.")
+                if kitten_manager.owns_process() and st.button(
+                    "Detener KittenTTS", key="kitten-stop"
+                ):
+                    try:
+                        kitten_manager.stop()
+                    except KittenClientError as exc:
+                        st.error("No fue posible detener KittenTTS.")
+                        with st.expander("Ver detalles técnicos"):
+                            st.code(str(exc))
+                    else:
+                        _clear_diagnostics_cache()
+                        st.rerun()
+            elif state in {ProviderState.NOT_RUNNING, ProviderState.NOT_INSTALLED} and st.button(
+                "Iniciar KittenTTS", key="kitten-start"
+            ):
+                with st.spinner("Cargando modelo KittenTTS..."):
+                    try:
+                        KittenBackendManager(paths.root).start()
+                    except KittenClientError as exc:
+                        st.error("No fue posible iniciar KittenTTS.")
+                        with st.expander("Ver detalles técnicos"):
+                            st.code(str(exc))
+                    else:
+                        _clear_diagnostics_cache()
+                        st.rerun()
         if st.button("Abrir Speech Note", use_container_width=True):
             try:
                 open_speechnote()
@@ -757,8 +848,7 @@ def _render_sidebar(
         records = store.list_projects()
         if records:
             labels = {
-                record.project_id: f"{record.title} · {record.project_id[:8]}"
-                for record in records
+                record.project_id: f"{record.title} · {record.project_id[:8]}" for record in records
             }
             selected = st.selectbox(
                 "Proyectos guardados",
@@ -872,9 +962,7 @@ def _detected_provider_selections(
 def _remember_provider_catalogs(diagnostics: dict[str, object]) -> None:
     catalogs = {
         str(provider_id): dict(values)
-        for provider_id, values in st.session_state.get(
-            "provider_selection_catalogs", {}
-        ).items()
+        for provider_id, values in st.session_state.get("provider_selection_catalogs", {}).items()
         if isinstance(values, dict)
     }
     for provider_id in _provider_diagnostics(diagnostics):
@@ -1002,9 +1090,7 @@ def _render_qwen_backend(paths: AppPaths, diagnostics: dict[str, object]) -> Non
                 key="qwen-cpu-emergency-confirmation",
                 help="Nunca se activa automáticamente después de un fallo GPU.",
             )
-            if cpu_confirmation != bool(
-                st.session_state.get("qwen_cpu_emergency_confirmed")
-            ):
+            if cpu_confirmation != bool(st.session_state.get("qwen_cpu_emergency_confirmed")):
                 st.session_state.qwen_cpu_emergency_confirmed = cpu_confirmation
                 if cpu_confirmation:
                     st.session_state.qwen_session_confirmed = False
@@ -1027,8 +1113,7 @@ def _render_qwen_backend(paths: AppPaths, diagnostics: dict[str, object]) -> Non
         if cpu_policy_enabled and st.button(
             "Iniciar CPU de emergencia",
             disabled=(
-                state != "offline"
-                or not st.session_state.get("qwen_cpu_emergency_confirmed")
+                state != "offline" or not st.session_state.get("qwen_cpu_emergency_confirmed")
             ),
             use_container_width=True,
         ):
@@ -1262,9 +1347,7 @@ def _provider_selection_options(
         if selection_id and selection_id not in labels:
             labels[selection_id] = selection_id
     displayed = {
-        voice_id: (
-            label if voice_id in current else f"{label} · guardada; no detectada ahora"
-        )
+        voice_id: (label if voice_id in current else f"{label} · guardada; no detectada ahora")
         for voice_id, label in labels.items()
     }
     return list(labels), displayed
@@ -1293,16 +1376,12 @@ def _provider_language_options(
     return languages
 
 
-def _provider_ids(
-    project: DialogueProject, diagnostics: dict[str, object]
-) -> list[str]:
+def _provider_ids(project: DialogueProject, diagnostics: dict[str, object]) -> list[str]:
     details = _provider_diagnostics(diagnostics)
     raw_order = diagnostics.get("provider_order")
     order = [str(value) for value in raw_order] if isinstance(raw_order, (list, tuple)) else []
     provider_ids = [provider_id for provider_id in order if provider_id in details]
-    provider_ids.extend(
-        provider_id for provider_id in details if provider_id not in provider_ids
-    )
+    provider_ids.extend(provider_id for provider_id in details if provider_id not in provider_ids)
     for speaker in project.speakers:
         provider_id = speaker.tts_config.provider
         if provider_id not in provider_ids:
@@ -1337,6 +1416,8 @@ QWEN_LANGUAGE_LABELS = {
     "russian": "Ruso",
     "spanish": "Español",
 }
+
+
 def _qwen_options(diagnostics: dict[str, object]) -> tuple[list[str], list[str]]:
     details = _provider_diagnostics(diagnostics)
     detail = details.get("qwen")
@@ -1471,7 +1552,19 @@ def _default_provider_config(
     diagnostics: dict[str, object],
     provider_id: str,
 ) -> SpeakerTTSConfig:
-    detail = _provider_diagnostics(diagnostics)[provider_id]
+    details = _provider_diagnostics(diagnostics)
+    if provider_id == "kitten":
+        detail = details.get(provider_id)
+        voices = [voice.voice_id for voice in detail.voices] if detail else []
+        return SpeakerTTSConfig(
+            provider="kitten",
+            model_id=DEFAULT_KITTEN_MODEL,
+            voice_id=voices[0] if voices else "",
+            voice_label=voices[0] if voices else "",
+            language="es",
+            speed=1.0,
+        )
+    detail = details[provider_id]
     selections, labels = _provider_selection_options(project, diagnostics, provider_id)
     languages = _provider_language_options(project, diagnostics, provider_id)
     if project.language.startswith("es") and "spanish" in languages:
@@ -1543,83 +1636,86 @@ def _profile_binding_editor(
     if provider_caps.model_selection:
         model_ids = [item.model_id for item in detail.models]
         current_model = (
-            binding.model_id
-            if binding is not None and binding.provider_id == provider_id
-            else None
+            binding.model_id if binding is not None and binding.provider_id == provider_id else None
         )
         if current_model and current_model not in model_ids:
             model_ids.append(current_model)
         choices = model_ids or [""]
         model_key = f"{key_prefix}-{provider_id}-model"
-        model_id = st.selectbox(
-            "Modelo",
-            choices,
-            format_func=lambda value: next(
-                (item.name for item in detail.models if item.model_id == value),
-                value or "Sin modelos detectados",
-            ),
-            key=model_key,
-            disabled=disabled,
-            **_selectbox_model_default(
-                st.session_state,
-                model_key,
+        model_id = (
+            st.selectbox(
+                "Modelo",
                 choices,
-                current_model if current_model in choices else choices[0],
-            ),
-        ) or None
+                format_func=lambda value: next(
+                    (item.name for item in detail.models if item.model_id == value),
+                    value or "Sin modelos detectados",
+                ),
+                key=model_key,
+                disabled=disabled,
+                **_selectbox_model_default(
+                    st.session_state,
+                    model_key,
+                    choices,
+                    current_model if current_model in choices else choices[0],
+                ),
+            )
+            or None
+        )
     if provider_caps.voice_selection:
         voice_ids = [item.voice_id for item in detail.voices]
         current_voice = (
-            binding.voice_id
-            if binding is not None and binding.provider_id == provider_id
-            else None
+            binding.voice_id if binding is not None and binding.provider_id == provider_id else None
         )
         if current_voice and current_voice not in voice_ids:
             voice_ids.append(current_voice)
         choices = voice_ids or [""]
         voice_key = f"{key_prefix}-{provider_id}-voice"
-        voice_id = st.selectbox(
-            "Voz",
-            choices,
-            format_func=lambda value: next(
-                (item.name for item in detail.voices if item.voice_id == value),
-                value or "Sin voces detectadas",
-            ),
-            key=voice_key,
-            disabled=disabled,
-            **_selectbox_model_default(
-                st.session_state,
-                voice_key,
+        voice_id = (
+            st.selectbox(
+                "Voz",
                 choices,
-                current_voice if current_voice in choices else choices[0],
-            ),
-        ) or None
+                format_func=lambda value: next(
+                    (item.name for item in detail.voices if item.voice_id == value),
+                    value or "Sin voces detectadas",
+                ),
+                key=voice_key,
+                disabled=disabled,
+                **_selectbox_model_default(
+                    st.session_state,
+                    voice_key,
+                    choices,
+                    current_voice if current_voice in choices else choices[0],
+                ),
+            )
+            or None
+        )
     if provider_caps.language_selection:
         language_ids = [item.language_id for item in detail.languages]
         current_language = (
-            binding.language
-            if binding is not None and binding.provider_id == provider_id
-            else None
+            binding.language if binding is not None and binding.provider_id == provider_id else None
         )
         if current_language and current_language not in language_ids:
             language_ids.append(current_language)
         choices = language_ids or [""]
         language_key = f"{key_prefix}-{provider_id}-language"
-        language = st.selectbox(
-            "Idioma",
-            choices,
-            format_func=lambda value: QWEN_LANGUAGE_LABELS.get(
-                value, value.title() if value else "Sin idiomas detectados"
-            ),
-            key=language_key,
-            disabled=disabled,
-            **_selectbox_model_default(
-                st.session_state,
-                language_key,
+        language = (
+            st.selectbox(
+                "Idioma",
                 choices,
-                current_language if current_language in choices else choices[0],
-            ),
-        ) or None
+                format_func=lambda value: QWEN_LANGUAGE_LABELS.get(
+                    value, value.title() if value else "Sin idiomas detectados"
+                ),
+                key=language_key,
+                disabled=disabled,
+                **_selectbox_model_default(
+                    st.session_state,
+                    language_key,
+                    choices,
+                    current_language if current_language in choices else choices[0],
+                ),
+            )
+            or None
+        )
     if provider_caps.speed_control:
         speed = float(
             st.number_input(
@@ -1645,19 +1741,25 @@ def _profile_binding_editor(
             )
         )
     if provider_caps.emotion_control:
-        emotion = st.text_input(
-            "Emoción",
-            value=binding.emotion if binding and binding.emotion else "",
-            key=f"{key_prefix}-{provider_id}-emotion",
-            disabled=disabled,
-        ).strip() or None
+        emotion = (
+            st.text_input(
+                "Emoción",
+                value=binding.emotion if binding and binding.emotion else "",
+                key=f"{key_prefix}-{provider_id}-emotion",
+                disabled=disabled,
+            ).strip()
+            or None
+        )
     if provider_caps.instruct_control:
-        instruction_text = st.text_input(
-            "Instrucción de voz",
-            value=(binding.instruction_text if binding else None) or "",
-            key=f"{key_prefix}-{provider_id}-instruction",
-            disabled=disabled,
-        ).strip() or None
+        instruction_text = (
+            st.text_input(
+                "Instrucción de voz",
+                value=(binding.instruction_text if binding else None) or "",
+                key=f"{key_prefix}-{provider_id}-instruction",
+                disabled=disabled,
+            ).strip()
+            or None
+        )
     if provider_caps.seed_control or provider_caps.sampling_controls:
         binding_config = SpeakerTTSConfig(
             provider=provider_id,
@@ -1718,13 +1820,16 @@ def _voice_profile_editor(
         height=80,
         disabled=disabled,
     )
-    locale = st.text_input(
-        "Locale preferido",
-        value=(profile.locale if profile else None) or "",
-        placeholder="es-MX",
-        key=f"{key_prefix}-locale",
-        disabled=disabled,
-    ).strip() or None
+    locale = (
+        st.text_input(
+            "Locale preferido",
+            value=(profile.locale if profile else None) or "",
+            placeholder="es-MX",
+            key=f"{key_prefix}-locale",
+            disabled=disabled,
+        ).strip()
+        or None
+    )
     tags_text = st.text_input(
         "Tags (separados por comas)",
         value=", ".join(profile.tags) if profile else "",
@@ -1833,8 +1938,7 @@ def _render_dialogue_script_import(
         key="dialogue-script-input",
         height=220,
         placeholder=(
-            "# Título opcional\n\nPROFESOR:\nBuenos días.\n\n"
-            "ANA:\nProfesor, tengo una pregunta."
+            "# Título opcional\n\nPROFESOR:\nBuenos días.\n\nANA:\nProfesor, tengo una pregunta."
         ),
         disabled=not capabilities.can_edit_project,
     )
@@ -1932,18 +2036,12 @@ def _render_dialogue_script_import(
             ).strip()
             if not new_name:
                 unresolved.append(character)
-            assignments.append(
-                CharacterSpeakerAssignment.create(character, new_name)
-            )
+            assignments.append(CharacterSpeakerAssignment.create(character, new_name))
         else:
-            assignments.append(
-                CharacterSpeakerAssignment.existing(character, selected)
-            )
+            assignments.append(CharacterSpeakerAssignment.existing(character, selected))
 
     if unresolved:
-        st.warning(
-            "Asigna o crea un speaker para: " + ", ".join(unresolved)
-        )
+        st.warning("Asigna o crea un speaker para: " + ", ".join(unresolved))
     else:
         st.markdown("**Confirmación**")
         for assignment in assignments:
@@ -1989,9 +2087,7 @@ def _render_voice_profiles(
     capabilities: ProjectCapabilities,
 ) -> None:
     st.markdown("## Perfiles de voz")
-    st.caption(
-        "La intención sonora se guarda aparte del proveedor y del modelo concretos."
-    )
+    st.caption("La intención sonora se guarda aparte del proveedor y del modelo concretos.")
     for profile in list(project.voice_profiles):
         with st.expander(profile.name or "Perfil sin nombre"):
             candidate = _voice_profile_editor(
@@ -2034,11 +2130,7 @@ def _render_voice_profiles(
                 "Eliminar",
                 key=f"voice-profile-delete-{profile.profile_id}",
                 disabled=not capabilities.can_edit_project or bool(assigned),
-                help=(
-                    "Asignado a: " + ", ".join(assigned)
-                    if assigned
-                    else None
-                ),
+                help=("Asignado a: " + ", ".join(assigned) if assigned else None),
             ):
                 try:
                     remove_voice_profile(project, profile.profile_id)
@@ -2093,13 +2185,9 @@ def _test_voice(
             destination,
             registry,
             execution_mode=(
-                "cpu"
-                if st.session_state.get("qwen_cpu_emergency_confirmed")
-                else "default"
+                "cpu" if st.session_state.get("qwen_cpu_emergency_confirmed") else "default"
             ),
-            confirm_cpu_fallback=bool(
-                st.session_state.get("qwen_cpu_emergency_confirmed")
-            ),
+            confirm_cpu_fallback=bool(st.session_state.get("qwen_cpu_emergency_confirmed")),
         )
         provider = plan.provider
         request = plan.request
@@ -2108,9 +2196,7 @@ def _test_voice(
             result = provider.synthesize(request)
             if not result.ok:
                 if result.error_code is ProviderErrorCode.PROVIDER_BUSY:
-                    raise SynthesisBusyError(
-                        result.message or "El proveedor TTS está ocupado"
-                    )
+                    raise SynthesisBusyError(result.message or "El proveedor TTS está ocupado")
                 raise ProviderSynthesisError(result)
             return result
 
@@ -2132,6 +2218,10 @@ def _test_voice(
         ):
             previous_path.unlink(missing_ok=True)
     st.session_state[state_key] = str(destination)
+    if state_key == "preview_voice":
+        st.session_state.preview_voice_provider = provider.provider_id
+        st.session_state.preview_voice_model = request.model_id
+        st.session_state.preview_voice_selection = request.voice_id
     st.toast("Prueba de voz lista")
 
 
@@ -2163,9 +2253,579 @@ def _apply_speaker_widget_resets(project: DialogueProject) -> None:
                 )
 
 
+def _invalidate_visual_exports(project: DialogueProject) -> None:
+    project.touch()
+    st.session_state.video_mp4 = None
+    st.session_state.video_webm = None
+    st.session_state.project_zip = None
+
+
+def _wave_style_selector(
+    label: str,
+    style: str | None,
+    inherited: str,
+    key: str,
+    *,
+    disabled: bool,
+) -> str | None:
+    choices = [None, *WAVE_STYLES]
+    return st.selectbox(
+        label,
+        choices,
+        index=choices.index(style),
+        key=key,
+        disabled=disabled,
+        format_func=lambda value: inherited if value is None else WAVE_STYLE_LABELS[value],
+    )
+
+
+@st.cache_data(show_spinner=False, max_entries=32)
+def _cached_video_poster(path: Path, modified_ns: int) -> bytes:
+    return video_poster(path)
+
+
+def _show_background_poster(directory: Path, relative: str) -> None:
+    try:
+        resource = resolve_video_path(directory, relative)
+        assert resource is not None
+        st.image(_cached_video_poster(resource, resource.stat().st_mtime_ns), width=360)
+    except (OSError, ValueError) as exc:
+        st.warning(f"El fondo no está disponible: {exc}")
+
+
+def _select_video_file(key: str, *, disabled: bool):
+    return st.file_uploader(
+        "Subir imagen o video de fondo",
+        type=["png", "jpg", "jpeg", "mp4", "mov", "mkv", "webm"],
+        key=key,
+        disabled=disabled,
+    )
+
+
+def _render_speaker_video(
+    project: DialogueProject,
+    speaker: SpeakerProfile,
+    store: ProjectStore,
+    *,
+    disabled: bool,
+) -> None:
+    with st.expander("Presentación en video"):
+        st.caption("Dialogue Studio anima la señal del WAV con estos ajustes para el hablante.")
+        key = f"video-speaker-{speaker.speaker_id}"
+        color = st.color_picker(
+            "Color del hablante y de la onda",
+            speaker.visual_color,
+            key=f"{key}-color",
+            disabled=disabled,
+        ).upper()
+        if color != speaker.visual_color:
+            speaker.visual_color = color
+            _invalidate_visual_exports(project)
+        current = speaker.wave_override or WaveOverride()
+        style = _wave_style_selector(
+            "Estilo predeterminado de amplitud",
+            current.style,
+            "Heredar del proyecto",
+            f"{key}-style",
+            disabled=disabled,
+        )
+        default = project.video_settings
+        candidate = replace(current, style=style)
+        if st.checkbox(
+            "Ajustar tamaño y posición para este hablante",
+            value=any(
+                value is not None
+                for value in (
+                    current.width_percent,
+                    current.height_percent,
+                    current.x_percent,
+                    current.y_percent,
+                )
+            ),
+            key=f"{key}-geometry",
+            disabled=disabled,
+        ):
+            controls = st.columns(4)
+            candidate.width_percent = controls[0].slider(
+                "Ancho (%)",
+                20,
+                100,
+                current.width_percent or default.wave_width_percent,
+                key=f"{key}-width",
+                disabled=disabled,
+            )
+            candidate.height_percent = controls[1].slider(
+                "Alto (%)",
+                8,
+                50,
+                current.height_percent or default.wave_height_percent,
+                key=f"{key}-height",
+                disabled=disabled,
+            )
+            candidate.x_percent = controls[2].slider(
+                "Posición horizontal (%)",
+                0,
+                100,
+                current.x_percent if current.x_percent is not None else default.wave_x_percent,
+                key=f"{key}-x",
+                disabled=disabled,
+            )
+            candidate.y_percent = controls[3].slider(
+                "Posición vertical (%)",
+                0,
+                100,
+                current.y_percent if current.y_percent is not None else default.wave_y_percent,
+                key=f"{key}-y",
+                disabled=disabled,
+            )
+        else:
+            candidate = replace(
+                candidate, width_percent=None, height_percent=None, x_percent=None, y_percent=None
+            )
+        if style == "point":
+            candidate.point_size = st.slider(
+                "Tamaño de puntos (px)",
+                1,
+                8,
+                current.point_size or default.wave_point_size,
+                key=f"{key}-point-size",
+                disabled=disabled,
+            )
+        elif style in {"line", "p2p", "cline", "continuous"}:
+            candidate.line_width = st.slider(
+                "Grosor de línea (px)",
+                1,
+                6,
+                current.line_width or default.wave_line_width,
+                key=f"{key}-line-width",
+                disabled=disabled,
+            )
+        elif style in {"bars", "bars_symmetric"}:
+            bars = st.columns(2)
+            candidate.bar_width = bars[0].slider(
+                "Anchura de barras (px)",
+                2,
+                30,
+                current.bar_width or default.wave_bar_width,
+                key=f"{key}-bar-width",
+                disabled=disabled,
+            )
+            candidate.bar_gap = bars[1].slider(
+                "Separación entre barras (px)",
+                0,
+                30,
+                current.bar_gap if current.bar_gap is not None else default.wave_bar_gap,
+                key=f"{key}-bar-gap",
+                disabled=disabled,
+            )
+        override = None if candidate == WaveOverride() else candidate
+        if override != speaker.wave_override:
+            speaker.wave_override = override
+            _invalidate_visual_exports(project)
+        solid = None
+        if st.checkbox(
+            "Elegir color de fondo para este hablante",
+            value=speaker.video_background_color is not None,
+            key=f"{key}-choose-background",
+            disabled=disabled,
+        ):
+            solid = st.color_picker(
+                "Color de fondo del hablante",
+                speaker.video_background_color or default.background_color,
+                key=f"{key}-background-color",
+                disabled=disabled,
+            ).upper()
+        if solid != speaker.video_background_color:
+            speaker.video_background_color = solid
+            _invalidate_visual_exports(project)
+        panel = st.popover(
+            "Fondo personalizado (opcional)", key=f"{key}-background", on_change="rerun"
+        )
+        if panel.open:
+            with panel:
+                st.caption(
+                    "El color sólido basta para generar el video. Puedes usar un clip como fondo."
+                )
+                directory = (
+                    Path(st.session_state.project_dir) if st.session_state.project_dir else None
+                )
+                if speaker.default_video_relative_path and directory:
+                    _show_background_poster(directory, speaker.default_video_relative_path)
+                uploaded = _select_video_file(f"{key}-upload", disabled=disabled)
+                if st.button(
+                    "Usar como fondo", key=f"{key}-import", disabled=disabled or uploaded is None
+                ):
+                    try:
+                        directory = _ensure_saved(store)
+                        assert uploaded is not None
+                        relative, _ = import_video_bytes(
+                            directory, uploaded.getvalue(), uploaded.name
+                        )
+                        speaker.default_video_relative_path = relative
+                        _invalidate_visual_exports(project)
+                        _ensure_saved(store)
+                        st.rerun()
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        st.error(f"No se importó el fondo: {exc}")
+                if st.button(
+                    "Quitar fondo de video",
+                    key=f"{key}-remove",
+                    disabled=disabled or speaker.default_video_relative_path is None,
+                ):
+                    speaker.default_video_relative_path = None
+                    _invalidate_visual_exports(project)
+                    st.rerun()
+
+
+def _render_utterance_background(
+    project: DialogueProject,
+    utterance: Utterance,
+    store: ProjectStore,
+    key: str,
+    *,
+    disabled: bool,
+) -> None:
+    panel = st.popover("Fondo personalizado (opcional)", key=f"{key}-background", on_change="rerun")
+    if not panel.open:
+        return
+    with panel:
+        st.caption("El WAV se convierte en video sobre un fondo sólido si no eliges un clip.")
+        labels = {
+            "speaker": "Heredar el fondo del hablante",
+            "custom": "Elegir otro video de fondo",
+            "none": "Usar fondo sólido",
+        }
+        choice = st.selectbox(
+            "Fondo de esta intervención",
+            list(labels),
+            index=list(labels).index(utterance.video_mode),
+            format_func=labels.get,
+            key=f"{key}-background-mode",
+            disabled=disabled,
+        )
+        if choice == "custom":
+            directory = Path(st.session_state.project_dir) if st.session_state.project_dir else None
+            if utterance.video_relative_path and directory:
+                _show_background_poster(directory, utterance.video_relative_path)
+            uploaded = _select_video_file(f"{key}-upload", disabled=disabled)
+            if st.button(
+                "Usar como fondo", key=f"{key}-import", disabled=disabled or uploaded is None
+            ):
+                try:
+                    directory = _ensure_saved(store)
+                    assert uploaded is not None
+                    relative, _ = import_video_bytes(directory, uploaded.getvalue(), uploaded.name)
+                    utterance.video_relative_path = relative
+                    utterance.video_mode = "custom"
+                    _invalidate_visual_exports(project)
+                    _ensure_saved(store)
+                    st.rerun()
+                except (OSError, RuntimeError, ValueError) as exc:
+                    st.error(f"No se importó el fondo: {exc}")
+            if not utterance.video_relative_path:
+                st.caption("Elige un archivo para aplicar el fondo personalizado.")
+                return
+        if choice != utterance.video_mode:
+            utterance.video_mode = choice
+            _invalidate_visual_exports(project)
+
+
+@st.cache_data(show_spinner=False, max_entries=128)
+def _cached_wav_sha256(path: Path, modified_ns: int, size: int) -> str:
+    return sha256_file(path)
+
+
+def _audio_version(audio: Path) -> str:
+    metadata = audio.stat()
+    return _cached_wav_sha256(audio, metadata.st_mtime_ns, metadata.st_size)
+
+
+def _render_utterance_video_options(
+    project: DialogueProject,
+    utterance: Utterance,
+    key: str,
+    *,
+    disabled: bool,
+) -> None:
+    current = utterance.wave_override or WaveOverride()
+    wave = resolve_wave(project, utterance)
+    style = _wave_style_selector(
+        "Estilo de visualización",
+        current.style,
+        "Heredar configuración del hablante",
+        f"{key}-style",
+        disabled=disabled,
+    )
+    color = None
+    if st.checkbox(
+        "Personalizar el color",
+        value=current.color is not None,
+        key=f"{key}-choose-color",
+        disabled=disabled,
+    ):
+        color = st.color_picker(
+            "Color de esta intervención",
+            current.color or wave.color,
+            key=f"{key}-color",
+            disabled=disabled,
+        ).upper()
+    amplitude = st.slider(
+        "Altura máxima de amplitud (%)",
+        10,
+        100,
+        wave.amplitude_percent,
+        key=f"{key}-amplitude",
+        disabled=disabled,
+    )
+    candidate = replace(
+        current,
+        style=style,
+        color=color,
+        amplitude_percent=(
+            amplitude if amplitude != wave.amplitude_percent else current.amplitude_percent
+        ),
+    )
+    override = None if candidate == WaveOverride() else candidate
+    if override != utterance.wave_override:
+        utterance.wave_override = override
+        _invalidate_visual_exports(project)
+
+    options = project.video_settings
+    checks = st.columns(2)
+    show_name = checks[0].checkbox(
+        "Mostrar nombre del hablante",
+        options.show_names if utterance.video_show_name is None else utterance.video_show_name,
+        key=f"{key}-show-name",
+        disabled=disabled,
+    )
+    show_subtitle = checks[1].checkbox(
+        "Mostrar subtítulo",
+        options.show_subtitles
+        if utterance.video_show_subtitle is None
+        else utterance.video_show_subtitle,
+        key=f"{key}-show-subtitle",
+        disabled=disabled,
+    )
+    desired_name = None if show_name == options.show_names else show_name
+    desired_subtitle = None if show_subtitle == options.show_subtitles else show_subtitle
+    solid = None
+    if st.checkbox(
+        "Personalizar el color sólido del fondo",
+        value=utterance.video_background_color is not None,
+        key=f"{key}-choose-solid",
+        disabled=disabled,
+    ):
+        solid = st.color_picker(
+            "Color sólido del fondo",
+            utterance_background_color(project, utterance),
+            key=f"{key}-solid",
+            disabled=disabled,
+        ).upper()
+    if (desired_name, desired_subtitle, solid) != (
+        utterance.video_show_name,
+        utterance.video_show_subtitle,
+        utterance.video_background_color,
+    ):
+        utterance.video_show_name = desired_name
+        utterance.video_show_subtitle = desired_subtitle
+        utterance.video_background_color = solid
+        _invalidate_visual_exports(project)
+
+
+def _transparent_preview(clip: bytes | str, key: str, *, loop: bool = False) -> None:
+    backdrop = st.selectbox(
+        "Fondo de previsualización",
+        ("Cuadros grises", "Color de prueba"),
+        key=f"{key}-backdrop",
+    )
+    if backdrop == "Color de prueba":
+        color = st.color_picker("Color de prueba", "#6054B8", key=f"{key}-test-color")
+        background = f"background-color:{color};"
+    else:
+        background = (
+            "background:conic-gradient(#D8D8D8 25%,#B6B6B6 0 50%,"
+            "#D8D8D8 0 75%,#B6B6B6 0) 0 0 / 24px 24px;"
+        )
+    st.markdown(f"<style>.st-key-{key} video{{{background}}}</style>", unsafe_allow_html=True)
+    with st.container(key=key):
+        st.video(clip, format="video/webm", muted=loop, loop=loop, width=640)
+
+
+def _video_download(path: Path, label: str, key: str) -> None:
+    with path.open("rb") as handle:
+        st.download_button(
+            label,
+            handle,
+            file_name=path.name,
+            mime=f"video/{path.suffix[1:]}",
+            key=key,
+            on_click="ignore",
+        )
+
+
+def _render_utterance_video(
+    project: DialogueProject,
+    utterance: Utterance,
+    store: ProjectStore,
+    audio: Path | None,
+    *,
+    disabled: bool,
+    ffmpeg_available: bool,
+) -> None:
+    key = f"video-utterance-{utterance.utterance_id}"
+    directory = Path(st.session_state.project_dir) if st.session_state.project_dir else None
+    version = _audio_version(audio) if audio else None
+    previous = utterance.video
+    ready = bool(audio and ffmpeg_available and not disabled)
+    current_visuals = visual_version(project, utterance)
+    previous_path = None
+    if previous and directory:
+        try:
+            candidate = safe_write_path(directory, previous.relative_path)
+            if candidate.is_file():
+                previous_path = candidate
+        except ValueError:
+            pass
+    previous_current = bool(
+        previous
+        and previous_path
+        and version == previous.source_audio_version
+        and current_visuals == previous.visual_version
+    )
+    if previous is None:
+        st.caption("Video · no generado")
+    elif previous_path is None:
+        st.warning("El MP4 guardado no está disponible. Puedes generar otra versión.")
+    elif version != previous.source_audio_version:
+        st.warning("Video desactualizado. El WAV vigente ya no coincide con el que usó este MP4.")
+    elif not previous_current:
+        st.warning("Video desactualizado. Cambiaste la presentación del MP4.")
+    else:
+        st.caption("Video · generado desde el WAV vigente")
+
+    if audio is None:
+        st.caption("Primero genera y revisa el audio de esta intervención.")
+    elif not ffmpeg_available:
+        st.caption("FFmpeg y FFprobe son necesarios para previsualizar y exportar.")
+    if st.button("Generar video de esta intervención", key=f"{key}-open", disabled=not ready):
+        st.session_state[f"{key}-open-panel"] = True
+    open_panel = st.session_state.get(f"{key}-open-panel", False)
+    if not (open_panel or previous or utterance.video_webm):
+        return
+
+    with st.container(border=True, key=f"{key}-panel"):
+        st.markdown("#### Video de la intervención")
+        st.caption("La visualización usa la amplitud del WAV seleccionado.")
+        _render_utterance_video_options(project, utterance, key, disabled=disabled)
+        background_type = project.video_settings.effective_background_type
+        if background_type == "custom":
+            _render_utterance_background(project, utterance, store, key, disabled=disabled)
+        current_visuals = visual_version(project, utterance)
+        transparent_preview = background_type == "transparent"
+        signature = (
+            utterance.utterance_id,
+            version,
+            visual_version(project, utterance, transparent=transparent_preview),
+        )
+        actions = st.columns(3)
+        if actions[0].button(
+            "Previsualizar onda del WAV", key=f"{key}-preview", disabled=not ready
+        ):
+            try:
+                assert directory is not None
+                with st.spinner("Dibujando la amplitud del WAV…"):
+                    clip = render_utterance_preview(
+                        project, directory, utterance.utterance_id, transparent=transparent_preview
+                    )
+                st.session_state.video_preview = (signature, clip)
+            except (OSError, RuntimeError, ValueError) as exc:
+                st.error(f"No se pudo preparar la vista previa: {exc}")
+        for column, transparent, label, suffix in (
+            (actions[1], False, "MP4", ""),
+            (actions[2], True, "WebM transparente", "-webm"),
+        ):
+            if not column.button(
+                f"Generar {label}", key=f"{key}-build{suffix}", disabled=not ready
+            ):
+                continue
+            try:
+                assert audio is not None and version is not None
+                directory = _ensure_saved(store)
+                with st.spinner(f"Generando {label} a partir del WAV…"):
+                    path = build_utterance_video(
+                        project,
+                        directory,
+                        utterance.utterance_id,
+                        transparent=transparent,
+                        include_audio=not transparent or project.video_settings.include_webm_audio,
+                    )
+                if sha256_file(audio) != version:
+                    raise ValueError(
+                        "El WAV cambió durante la exportación. Vuelve a revisar el audio."
+                    )
+                wave = resolve_wave(project, utterance)
+                export = UtteranceVideo(
+                    path.relative_to(directory).as_posix(),
+                    version,
+                    visual_version(project, utterance, transparent=transparent),
+                    wave.style,
+                    wave.color,
+                )
+                if transparent:
+                    utterance.video_webm = export
+                else:
+                    utterance.video = export
+                _ensure_saved(store)
+                st.rerun()
+            except (OSError, RuntimeError, ValueError) as exc:
+                st.error(f"No se pudo generar {label}: {exc}")
+        preview = st.session_state.video_preview
+        if preview and preview[0] == signature and ready:
+            st.caption(
+                "La vista previa usa hasta tres segundos de las muestras del WAV seleccionado."
+            )
+            if transparent_preview:
+                _transparent_preview(preview[1], f"{key}-preview-alpha", loop=True)
+            else:
+                st.video(preview[1], autoplay=True, muted=True, loop=True, width=640)
+        if previous_path:
+            current = (
+                previous_current
+                and previous is not None
+                and current_visuals == previous.visual_version
+            )
+            st.video(str(previous_path), width=640)
+            _video_download(
+                previous_path,
+                "Descargar MP4" if current else "Descargar MP4 anterior",
+                f"{key}-download",
+            )
+        saved_overlay = utterance.video_webm
+        if saved_overlay and directory:
+            try:
+                overlay_path = safe_write_path(directory, saved_overlay.relative_path)
+                if not overlay_path.is_file():
+                    raise FileNotFoundError("El WebM guardado no está disponible.")
+            except (OSError, ValueError) as exc:
+                st.warning(str(exc))
+            else:
+                if (
+                    version != saved_overlay.source_audio_version
+                    or saved_overlay.visual_version != visual_version(
+                        project, utterance, transparent=True
+                    )
+                ):
+                    st.warning("WebM desactualizado. Puedes generar una versión nueva.")
+                _transparent_preview(str(overlay_path), f"{key}-export-alpha")
+                _video_download(
+                    overlay_path, "Descargar WebM transparente para OBS", f"{key}-download-webm"
+                )
+
+
 def _render_speakers(
     project: DialogueProject,
     paths: AppPaths,
+    store: ProjectStore,
     diagnostics: dict[str, object],
     capabilities: ProjectCapabilities,
 ) -> None:
@@ -2187,13 +2847,13 @@ def _render_speakers(
     for speaker in list(project.speakers):
         config = speaker.tts_config
         using_profile = speaker.voice_profile_id is not None
-        color = COLORS.get(speaker.color_key, COLORS["accent"])
+        color = speaker.visual_color
         with st.container(border=True, key=f"speaker-card-{speaker.speaker_id}"):
             st.markdown(
                 f'<div class="speaker-rule" style="background:{color}"></div>',
                 unsafe_allow_html=True,
             )
-            columns = st.columns([1.1, 1.1, 0.8])
+            columns = st.columns(2)
             name = columns[0].text_input(
                 "Nombre",
                 speaker.name,
@@ -2204,7 +2864,7 @@ def _render_speakers(
                 update_speaker_name(project, speaker.speaker_id, name)
                 _reset_artifacts()
             provider = columns[1].selectbox(
-                "Motor de voz",
+                "Motor de síntesis",
                 provider_ids,
                 index=provider_ids.index(config.provider),
                 format_func=lambda value: labels.get(value, f"{value} · no registrado"),
@@ -2217,21 +2877,14 @@ def _render_speakers(
                 _queue_speaker_widget_reset(speaker.speaker_id)
                 _reset_artifacts()
                 st.rerun()
-            color_key = columns[2].selectbox(
-                "Color",
-                list(COLORS),
-                index=list(COLORS).index(speaker.color_key) if speaker.color_key in COLORS else 2,
-                format_func=lambda value: value.capitalize(),
-                key=f"speaker-color-{speaker.speaker_id}",
-                disabled=not capabilities.can_edit_project,
+            _render_speaker_video(
+                project, speaker, store, disabled=not capabilities.can_edit_project
             )
-            if color_key != speaker.color_key:
-                speaker.color_key = color_key
-                project.touch()
 
-            profile_options: list[str | None] = [None, *(
-                profile.profile_id for profile in project.voice_profiles
-            )]
+            profile_options: list[str | None] = [
+                None,
+                *(profile.profile_id for profile in project.voice_profiles),
+            ]
             selected_profile = st.selectbox(
                 "Perfil de voz",
                 profile_options,
@@ -2271,63 +2924,137 @@ def _render_speakers(
                 )
                 voice = config.voice_id
                 voice_label = config.voice_label
+                model_id = config.model_id
                 language = config.language
+                speed = config.speed
                 generation_options = dict(config.generation_options)
                 instruction_text = config.instruction_text
                 reset = False
 
-                if provider_caps.model_selection or provider_caps.voice_selection:
+                if config.provider == "kitten":
+                    model_choices = [item.model_id for item in detail.models]
+                    if config.model_id and config.model_id not in model_choices:
+                        model_choices.append(config.model_id)
+                    model_choices = model_choices or [DEFAULT_KITTEN_MODEL]
+                    model_key = f"speaker-kitten-model-{speaker.speaker_id}"
+                    model_id = st.selectbox(
+                        "Modelo",
+                        model_choices,
+                        format_func=lambda value: value.rsplit("/", 1)[-1],
+                        key=model_key,
+                        disabled=not capabilities.can_edit_project or using_profile,
+                        **_selectbox_model_default(
+                            st.session_state,
+                            model_key,
+                            model_choices,
+                            config.model_id
+                            if config.model_id in model_choices
+                            else model_choices[0],
+                        ),
+                    )
+                    from .tts.kitten_provider import KittenProvider
+
+                    voices = KittenProvider(paths.root).list_voices(model_id)
+                    voice_choices = [item.voice_id for item in voices]
+                    if (
+                        config.voice_id
+                        and config.voice_id not in voice_choices
+                        and model_id == config.model_id
+                    ):
+                        voice_choices.append(config.voice_id)
+                    if not voice_choices:
+                        st.info("Carga KittenTTS para consultar las voces españolas disponibles.")
+                    voice_choices = voice_choices or [""]
+                    voice_key = (
+                        f"speaker-kitten-voice-{speaker.speaker_id}-{model_id.rsplit('/', 1)[-1]}"
+                    )
+                    voice = st.selectbox(
+                        "Voz",
+                        voice_choices,
+                        key=voice_key,
+                        disabled=not capabilities.can_edit_project or using_profile or not voices,
+                        **_selectbox_model_default(
+                            st.session_state,
+                            voice_key,
+                            voice_choices,
+                            config.voice_id
+                            if config.voice_id in voice_choices
+                            else voice_choices[0],
+                        ),
+                    )
+                    voice_label = voice
+                    language = st.selectbox(
+                        "Idioma",
+                        ["es"],
+                        format_func=lambda _value: "Español",
+                        key=f"speaker-kitten-language-{speaker.speaker_id}",
+                        disabled=True,
+                    )
+                    speed = st.number_input(
+                        "Velocidad",
+                        min_value=0.5,
+                        max_value=2.0,
+                        value=float(config.speed if config.speed is not None else 1.0),
+                        step=0.05,
+                        format="%.2f",
+                        key=f"speaker-kitten-speed-{speaker.speaker_id}",
+                        disabled=not capabilities.can_edit_project or using_profile,
+                    )
+                    st.caption(
+                        "● Modelo cargado"
+                        if detail.status.available and model_id == detail.status.active_model_id
+                        else "○ Modelo no disponible. No se descargará automáticamente."
+                    )
+                    with st.expander("Opciones avanzadas de KittenTTS"):
+                        st.caption(
+                            "kittenml 0.9.8 con nano no expone seed, presets expresivos, "
+                            "temperatura ni control de prosodia en este backend. "
+                            "La normalización a 48 kHz se aplica después al mezclar."
+                        )
+                        st.caption("El servicio solo escucha en 127.0.0.1; puerto interno 8767.")
+                elif provider_caps.model_selection or provider_caps.voice_selection:
                     choices = selections or [config.voice_id]
                     current = config.voice_id if config.voice_id in choices else choices[0]
-                    selection_label = (
-                        "Modelo" if provider_caps.model_selection else "Voz"
-                    )
+                    selection_label = "Modelo" if provider_caps.model_selection else "Voz"
                     voice_key = f"speaker-voice-{speaker.speaker_id}"
                     voice = st.selectbox(
                         selection_label,
                         choices,
                         format_func=lambda value, current_labels=selection_labels: (
-                            current_labels.get(
-                                value, value or "Sin selecciones detectadas"
-                            )
+                            current_labels.get(value, value or "Sin selecciones detectadas")
                         ),
                         key=voice_key,
                         disabled=not capabilities.can_edit_project or using_profile,
-                        **_selectbox_model_default(
-                            st.session_state, voice_key, choices, current
-                        ),
+                        **_selectbox_model_default(st.session_state, voice_key, choices, current),
                     )
                     if voice != config.voice_id:
                         voice_label = selection_labels.get(voice, voice)
                 else:
                     st.caption("Este proveedor no requiere elegir modelo ni voz.")
 
-                if provider_caps.language_selection:
-                    languages = _provider_language_options(
-                        project, diagnostics, config.provider
-                    )
+                if provider_caps.language_selection and config.provider != "kitten":
+                    languages = _provider_language_options(project, diagnostics, config.provider)
                     choices = languages or [config.language]
-                    current_language = (
-                        config.language if config.language in choices else choices[0]
-                    )
+                    current_language = config.language if config.language in choices else choices[0]
                     language = st.selectbox(
                         "Idioma",
                         choices,
                         index=choices.index(current_language),
-                        format_func=lambda value: QWEN_LANGUAGE_LABELS.get(
-                            value, value.title()
-                        ),
+                        format_func=lambda value: QWEN_LANGUAGE_LABELS.get(value, value.title()),
                         key=f"speaker-language-{speaker.speaker_id}",
                         disabled=not capabilities.can_edit_project or using_profile,
                     )
 
                 if provider_caps.instruct_control:
-                    instruction_text = st.text_input(
-                        "Instrucción de voz",
-                        value=config.instruction_text or "",
-                        key=f"speaker-instruction-{speaker.speaker_id}",
-                        disabled=not capabilities.can_edit_project or using_profile,
-                    ).strip() or None
+                    instruction_text = (
+                        st.text_input(
+                            "Instrucción de voz",
+                            value=config.instruction_text or "",
+                            key=f"speaker-instruction-{speaker.speaker_id}",
+                            disabled=not capabilities.can_edit_project or using_profile,
+                        ).strip()
+                        or None
+                    )
                 elif config.instruction_text:
                     st.warning("La configuración guardada usa una instrucción no soportada.")
 
@@ -2341,6 +3068,8 @@ def _render_speakers(
 
                 updated = SpeakerTTSConfig(
                     provider=config.provider,
+                    model_id=model_id,
+                    speed=speed,
                     voice_id=voice,
                     voice_label=voice_label,
                     language=language,
@@ -2352,7 +3081,9 @@ def _render_speakers(
                     and generation_options != _qwen_defaults(config)
                 )
                 if (
-                    updated.voice_id != config.voice_id
+                    updated.model_id != config.model_id
+                    or updated.speed != config.speed
+                    or updated.voice_id != config.voice_id
                     or updated.language != config.language
                     or updated.instruction_text != config.instruction_text
                     or sampling_changed
@@ -2389,11 +3120,32 @@ def _render_speakers(
                         st.warning("; ".join(errors))
 
             actions = st.columns([1, 1, 3])
-            provider_available = capabilities.provider_available(
-                effective_config.provider
+            provider_available = capabilities.provider_available(effective_config.provider)
+            kitten_preview_valid = True
+            if effective_config.provider == "kitten":
+                from .tts.kitten_provider import KittenProvider
+
+                kitten_preview_valid = (
+                    effective_config.model_id in KITTEN_MODELS
+                    and effective_config.voice_id
+                    in {
+                        item.voice_id
+                        for item in KittenProvider(paths.root).list_voices(
+                            effective_config.model_id
+                        )
+                    }
+                )
+            preview_text = (
+                st.text_input(
+                    "Texto de prueba de voz",
+                    value="Esta es una prueba de voz para Dialogue Studio.",
+                    key=f"kitten-preview-text-{speaker.speaker_id}",
+                )
+                if effective_config.provider == "kitten"
+                else None
             )
             if actions[0].button(
-                "Probar voz",
+                "▶ Probar voz" if effective_config.provider == "kitten" else "Probar voz",
                 key=f"test-voice-{speaker.speaker_id}",
                 disabled=(
                     effective_detail is None
@@ -2407,10 +3159,12 @@ def _render_speakers(
                         )
                         and not effective_config.voice_id
                     )
+                    or (effective_config.provider == "kitten" and not preview_text.strip())
+                    or not kitten_preview_valid
                 ),
             ):
                 try:
-                    _test_voice(paths, project, speaker)
+                    _test_voice(paths, project, speaker, text=preview_text)
                     _clear_diagnostics_cache()
                 except (
                     OSError,
@@ -2418,7 +3172,12 @@ def _render_speakers(
                     ProviderSynthesisError,
                     SynthesisBusyError,
                 ) as exc:
-                    st.error(str(exc))
+                    if effective_config.provider == "kitten":
+                        st.error("No fue posible generar el audio con KittenTTS.")
+                        with st.expander("Ver detalles técnicos"):
+                            st.code(str(exc))
+                    else:
+                        st.error(str(exc))
             in_use = any(item.speaker_id == speaker.speaker_id for item in project.utterances)
             if actions[1].button(
                 "Eliminar",
@@ -2435,6 +3194,14 @@ def _render_speakers(
     if preview and Path(preview).is_file():
         st.caption("Última prueba de voz")
         st.audio(preview, format="audio/wav")
+        preview_info = probe_audio(Path(preview))
+        st.caption(
+            f"Motor: {st.session_state.get('preview_voice_provider', 'TTS')} · "
+            f"Modelo: {st.session_state.get('preview_voice_model') or 'predeterminado'} · "
+            f"Voz: {st.session_state.get('preview_voice_selection') or 'predeterminada'} · "
+            f"Duración: {preview_info.duration_seconds:.2f} s · "
+            f"Sample rate original: {preview_info.sample_rate / 1000:g} kHz"
+        )
 
     with st.expander("Añadir hablante"):
         registered_provider_ids = [
@@ -2458,7 +3225,40 @@ def _render_speakers(
         new_selections, new_selection_labels = _provider_selection_options(
             project, diagnostics, new_provider
         )
-        if new_detail.capabilities.model_selection or new_detail.capabilities.voice_selection:
+        if new_provider == "kitten":
+            model_ids = [item.model_id for item in new_detail.models]
+            new_tts.model_id = st.selectbox(
+                "Modelo",
+                model_ids or [DEFAULT_KITTEN_MODEL],
+                format_func=lambda value: value.rsplit("/", 1)[-1],
+                key="new-speaker-kitten-model",
+                disabled=not capabilities.can_edit_project,
+            )
+            from .tts.kitten_provider import KittenProvider
+
+            voices = KittenProvider(paths.root).list_voices(new_tts.model_id)
+            voice_ids = [item.voice_id for item in voices]
+            if voice_ids:
+                new_tts.voice_id = st.selectbox(
+                    "Voz española",
+                    voice_ids,
+                    key="new-speaker-kitten-voice",
+                    disabled=not capabilities.can_edit_project,
+                )
+                new_tts.voice_label = new_tts.voice_id
+            else:
+                st.info("Carga KittenTTS para elegir una voz española.")
+            new_tts.speed = st.number_input(
+                "Velocidad",
+                min_value=0.5,
+                max_value=2.0,
+                value=1.0,
+                step=0.05,
+                format="%.2f",
+                key="new-speaker-kitten-speed",
+                disabled=not capabilities.can_edit_project,
+            )
+        elif new_detail.capabilities.model_selection or new_detail.capabilities.voice_selection:
             new_voice = st.selectbox(
                 "Modelo" if new_detail.capabilities.model_selection else "Voz",
                 new_selections or [new_tts.voice_id],
@@ -2480,7 +3280,11 @@ def _render_speakers(
                     if new_tts.language in new_languages
                     else 0
                 ),
-                format_func=lambda value: QWEN_LANGUAGE_LABELS.get(value, value.title()),
+                format_func=lambda value: (
+                    "Español"
+                    if new_provider == "kitten" and value == "es"
+                    else QWEN_LANGUAGE_LABELS.get(value, value.title())
+                ),
                 key=f"new-speaker-{new_provider}-language",
                 disabled=not capabilities.can_edit_project,
             )
@@ -2537,9 +3341,7 @@ def _render_qwen_gallery(
             format_func=lambda value: QWEN_LANGUAGE_LABELS.get(value, value.title()),
             key="qwen-gallery-language",
         )
-        default_voices = [
-            voice for voice in ("serena", "vivian", "ryan") if voice in qwen_voices
-        ]
+        default_voices = [voice for voice in ("serena", "vivian", "ryan") if voice in qwen_voices]
         selected_voices = st.multiselect(
             "Voces para comparar",
             qwen_voices,
@@ -2583,13 +3385,9 @@ def _render_qwen_gallery(
                     coordinator=GLOBAL_SYNTHESIS_COORDINATOR,
                     client=QwenClient(),
                     execution_mode=(
-                        "cpu"
-                        if st.session_state.get("qwen_cpu_emergency_confirmed")
-                        else "cuda"
+                        "cpu" if st.session_state.get("qwen_cpu_emergency_confirmed") else "cuda"
                     ),
-                    confirm_cpu_fallback=bool(
-                        st.session_state.get("qwen_cpu_emergency_confirmed")
-                    ),
+                    confirm_cpu_fallback=bool(st.session_state.get("qwen_cpu_emergency_confirmed")),
                 )
             st.session_state.qwen_gallery_records = records
             _clear_diagnostics_cache()
@@ -2649,9 +3447,7 @@ def _render_qwen_gallery(
                         SpeakerTTSConfig(
                             provider="qwen",
                             voice_id=record.voice_id,
-                            voice_label=QWEN_VOICE_LABELS.get(
-                                record.voice_id, record.voice_id
-                            ),
+                            voice_label=QWEN_VOICE_LABELS.get(record.voice_id, record.voice_id),
                             language=record.language,
                             generation_options=dict(options),
                         ),
@@ -2717,7 +3513,9 @@ def _run_generation(
             progress.progress(
                 (index - 1) / total,
                 text=(
-                    f"Intervención {index} de {total} · {voice.name} · "
+                    "Generando audio con KittenTTS..."
+                    if tts.provider == "kitten"
+                    else f"Intervención {index} de {total} · {voice.name} · "
                     f"{provider.display_name} / {tts.voice_id} · sintetizando"
                 ),
             )
@@ -2757,17 +3555,27 @@ def _run_generation(
                     GlobalPronunciationStore(paths).save(
                         st.session_state.global_pronunciation_rules
                     )
+                if tts.provider == "kitten":
+                    st.toast("Audio generado correctamente con KittenTTS")
             except SynthesisBusyError:
                 failures += 1
                 st.info(f"Sintetizando intervención {utterance.order:02d}…")
             except ProviderSynthesisError as exc:
                 failures += 1
-                st.error(
-                    f"Intervención {utterance.order} · {provider.display_name}: {exc}"
-                )
+                if tts.provider == "kitten":
+                    st.error("No fue posible generar el audio con KittenTTS.")
+                    with st.expander("Ver detalles técnicos"):
+                        st.code(str(exc))
+                else:
+                    st.error(f"Intervención {utterance.order} · {provider.display_name}: {exc}")
             except (OSError, RuntimeError, ValueError) as exc:
                 failures += 1
-                st.error(f"Intervención {utterance.order}: {exc}")
+                if tts.provider == "kitten":
+                    st.error("No fue posible generar el audio con KittenTTS.")
+                    with st.expander("Ver detalles técnicos"):
+                        st.code(str(exc))
+                else:
+                    st.error(f"Intervención {utterance.order}: {exc}")
             finally:
                 store.save(project, directory, sync_directory_name=False)
             progress.progress(index / total, text=f"Intervención {index} de {total} completada")
@@ -2817,9 +3625,7 @@ def _run_pending_generation(
         )
         if event.status is BatchSynthesisStatus.FAILED:
             utterance = next(
-                item
-                for item in project.utterances
-                if item.utterance_id == event.utterance_id
+                item for item in project.utterances if item.utterance_id == event.utterance_id
             )
             st.error(
                 f"Intervención {utterance.order} · {event.speaker_name}: "
@@ -2829,9 +3635,7 @@ def _run_pending_generation(
     def persist_progress(current_project: DialogueProject, _utterance: Utterance) -> None:
         store.save(current_project, directory, sync_directory_name=False)
         if st.session_state.global_pronunciation_rules:
-            GlobalPronunciationStore(paths).save(
-                st.session_state.global_pronunciation_rules
-            )
+            GlobalPronunciationStore(paths).save(st.session_state.global_pronunciation_rules)
 
     def run_coordinated(
         utterance: Utterance,
@@ -2862,13 +3666,9 @@ def _run_pending_generation(
                 )
             ),
             execution_mode=(
-                "cpu"
-                if st.session_state.get("qwen_cpu_emergency_confirmed")
-                else "cuda"
+                "cpu" if st.session_state.get("qwen_cpu_emergency_confirmed") else "cuda"
             ),
-            confirm_cpu_fallback=bool(
-                st.session_state.get("qwen_cpu_emergency_confirmed")
-            ),
+            confirm_cpu_fallback=bool(st.session_state.get("qwen_cpu_emergency_confirmed")),
             cache=TTSCache(paths.tts_cache),
             on_progress=show_progress,
             persist=persist_progress,
@@ -2877,9 +3677,7 @@ def _run_pending_generation(
         st.session_state.last_pending_batch_result = result
         _reset_artifacts()
         if result.failed:
-            st.warning(
-                f"Generación terminada: {result.failed} intervención(es) fallida(s)."
-            )
+            st.warning(f"Generación terminada: {result.failed} intervención(es) fallida(s).")
         else:
             st.toast("Generación pendiente completada")
     finally:
@@ -2923,22 +3721,28 @@ def _render_utterance_tts_override(
     )
     if enabled != (existing is not None):
         if enabled:
-            base = project.speaker(utterance.speaker_id).tts_config
+            base = effective_tts_config(project, utterance)
             replacement = UtteranceTTSOverride(
-                provider=base.provider,
-                voice_id=base.voice_id,
+                model_id=base.model_id,
+                voice_id=base.voice_id or None,
                 language=base.language,
+                speed=base.speed,
                 generation_options=dict(base.generation_options),
             )
         else:
             replacement = None
+        previous_provider = effective_tts_config(project, utterance).provider
         update_utterance_tts_override(project, utterance.utterance_id, replacement)
+        if effective_tts_config(project, utterance).provider != previous_provider:
+            _request_project_widget_reset()
         _reset_artifacts()
         st.rerun()
     if not enabled or existing is None:
         return
 
     effective = effective_tts_config(project, utterance)
+    if effective.provider not in provider_ids:
+        provider_ids.append(effective.provider)
     provider = st.selectbox(
         "Motor de voz para esta intervención",
         provider_ids,
@@ -2949,7 +3753,8 @@ def _render_utterance_tts_override(
     )
     detail = details.get(provider)
     if detail is None:
-        st.warning(f"El proveedor {provider} no está registrado en esta instalación.")
+        if provider != "kitten":
+            st.warning(f"El proveedor {provider} no está registrado en esta instalación.")
         return
     config = (
         effective
@@ -2957,15 +3762,55 @@ def _render_utterance_tts_override(
         else _default_provider_config(project, diagnostics, provider)
     )
     provider_caps = detail.capabilities
-    selections, selection_labels = _provider_selection_options(
-        project, diagnostics, provider
-    )
+    selections, selection_labels = _provider_selection_options(project, diagnostics, provider)
     voice = config.voice_id
+    model_id = config.model_id
     language = config.language
+    speed = config.speed
     instruction_text = config.instruction_text
     options = dict(config.generation_options)
     reset = False
-    if provider_caps.model_selection or provider_caps.voice_selection:
+    if provider == "kitten":
+        model_choices = [item.model_id for item in detail.models]
+        if config.model_id and config.model_id not in model_choices:
+            model_choices.append(config.model_id)
+        model_choices = model_choices or [DEFAULT_KITTEN_MODEL]
+        model_id = st.selectbox(
+            "Modelo KittenTTS para esta intervención",
+            model_choices,
+            format_func=lambda value: value.rsplit("/", 1)[-1],
+            index=model_choices.index(config.model_id) if config.model_id in model_choices else 0,
+            key=f"utterance-kitten-model-{utterance.utterance_id}",
+            disabled=disabled,
+        )
+        from .tts.kitten_provider import KittenProvider
+
+        voices = KittenProvider(AppPaths.discover().root).list_voices(model_id)
+        voice_choices = [item.voice_id for item in voices]
+        if config.voice_id and config.voice_id not in voice_choices and model_id == config.model_id:
+            voice_choices.append(config.voice_id)
+        voice_choices = voice_choices or [""]
+        voice = st.selectbox(
+            "Voz española para esta intervención",
+            voice_choices,
+            index=voice_choices.index(config.voice_id) if config.voice_id in voice_choices else 0,
+            key=f"utterance-kitten-voice-{utterance.utterance_id}-{model_id.rsplit('/', 1)[-1]}",
+            disabled=disabled or not voices,
+        )
+        language = "es"
+        selected_speed = st.number_input(
+            "Velocidad para esta intervención",
+            min_value=0.5,
+            max_value=2.0,
+            value=float(config.speed if config.speed is not None else 1.0),
+            step=0.05,
+            format="%.2f",
+            key=f"utterance-kitten-speed-{utterance.utterance_id}",
+            disabled=disabled,
+        )
+        if config.speed is not None or selected_speed != 1.0:
+            speed = selected_speed
+    elif provider_caps.model_selection or provider_caps.voice_selection:
         choices = selections or [config.voice_id]
         current_voice = config.voice_id if config.voice_id in choices else choices[0]
         voice = st.selectbox(
@@ -2980,12 +3825,10 @@ def _render_utterance_tts_override(
             key=f"utterance-{provider}-voice-{utterance.utterance_id}",
             disabled=disabled,
         )
-    if provider_caps.language_selection:
+    if provider_caps.language_selection and provider != "kitten":
         languages = _provider_language_options(project, diagnostics, provider)
         choices = languages or [config.language]
-        current_language = (
-            config.language if config.language in choices else choices[0]
-        )
+        current_language = config.language if config.language in choices else choices[0]
         language = st.selectbox(
             "Idioma para esta intervención",
             choices,
@@ -2995,12 +3838,15 @@ def _render_utterance_tts_override(
             disabled=disabled,
         )
     if provider_caps.instruct_control:
-        instruction_text = st.text_input(
-            "Instrucción para esta intervención",
-            value=config.instruction_text or "",
-            key=f"utterance-{provider}-instruction-{utterance.utterance_id}",
-            disabled=disabled,
-        ).strip() or None
+        instruction_text = (
+            st.text_input(
+                "Instrucción para esta intervención",
+                value=config.instruction_text or "",
+                key=f"utterance-{provider}-instruction-{utterance.utterance_id}",
+                disabled=disabled,
+            ).strip()
+            or None
+        )
     elif config.instruction_text:
         st.warning("La configuración guardada usa una instrucción no soportada.")
     if provider_caps.seed_control or provider_caps.sampling_controls:
@@ -3010,18 +3856,26 @@ def _render_utterance_tts_override(
                 key_prefix=f"utterance-{provider}-{utterance.utterance_id}",
                 disabled=disabled,
             )
-    base = project.speaker(utterance.speaker_id).tts_config
+    speaker = project.speaker(utterance.speaker_id)
+    default_provider = effective_speaker_tts_config(project, speaker).provider
+    base = effective_speaker_tts_config(project, speaker, provider_id=provider)
     has_sampling = provider_caps.seed_control or provider_caps.sampling_controls
     current_options = _qwen_defaults(effective) if has_sampling else {}
     desired_changed = (
         provider != effective.provider
+        or model_id != effective.model_id
+        or speed != effective.speed
         or voice != effective.voice_id
         or language != effective.language
         or options != current_options
         or instruction_text != effective.instruction_text
     )
     updated = UtteranceTTSOverride(
-        provider=provider if provider != base.provider else None,
+        provider=(
+            provider if provider != default_provider or provider == existing.provider else None
+        ),
+        model_id=model_id if model_id != base.model_id else None,
+        speed=speed if speed != base.speed else None,
         voice_id=voice if voice != base.voice_id else None,
         language=language if language != base.language else None,
         generation_options=(
@@ -3033,14 +3887,14 @@ def _render_utterance_tts_override(
             if has_sampling
             else {}
         ),
-        instruction_text=(
-            instruction_text if instruction_text != base.instruction_text else None
-        ),
+        instruction_text=(instruction_text if instruction_text != base.instruction_text else None),
     )
     if desired_changed:
         update_utterance_tts_override(project, utterance.utterance_id, updated)
         _reset_artifacts()
-        if reset:
+        if provider != effective.provider:
+            _request_project_widget_reset()
+        if reset or provider != effective.provider:
             st.rerun()
 
 
@@ -3089,7 +3943,7 @@ def _render_individual_exports(
     wav_key = individual_export_widget_key(utterance.utterance_id, "wav")
     mp3_key = individual_export_widget_key(utterance.utterance_id, "mp3")
     human = utterance.audio_source_kind == "human_recording"
-    wav_label = "WAV normalizado" if human else "Crear WAV"
+    wav_label = "WAV normalizado" if human else "Descargar WAV"
     mp3_download_label = "Descargar MP3 derivado" if human else "Descargar MP3"
     mp3_create_label = "Crear MP3 derivado" if human else "Crear MP3"
     if audio is None:
@@ -3130,9 +3984,7 @@ def _render_individual_exports(
         return
 
     can_create_mp3 = (
-        audio is not None
-        and bool(diagnostics["ffmpeg"])
-        and not capabilities.has_active_synthesis
+        audio is not None and bool(diagnostics["ffmpeg"]) and not capabilities.has_active_synthesis
     )
     if column_mp3.button(  # type: ignore[attr-defined]
         mp3_create_label,
@@ -3189,9 +4041,7 @@ def _render_human_recording(
         if normalized is not None:
             st.audio(str(normalized), format="audio/wav")
         else:
-            st.error(
-                f"Falta la grabación humana normalizada de la intervención {utterance.order}."
-            )
+            st.error(f"Falta la grabación humana normalizada de la intervención {utterance.order}.")
         downloads = st.columns(2)
         if original is not None:
             with original.open("rb") as handle:
@@ -3291,31 +4141,23 @@ def _render_utterance_audio_source(
     *,
     disabled: bool,
 ) -> None:
-    source_key = f"utterance-audio-source-{utterance.utterance_id}"
-    provider_id = effective_tts_config(project, utterance).provider
-    source_options = [provider_id, "human_recording"]
-    if utterance.audio_source_kind not in source_options:
-        source_options.insert(0, utterance.audio_source_kind)
-    labels = _provider_labels(diagnostics)
+    current = utterance.audio_source_kind
+    source_key = f"utterance-audio-source-{utterance.utterance_id}-{current}"
+    source_options = list(AUDIO_SOURCE_LABELS)
+    legacy_label = _provider_labels(diagnostics).get(current, current)
     selected = st.selectbox(
         "Origen del audio",
         source_options,
-        index=source_options.index(utterance.audio_source_kind),
-        format_func=lambda value: (
-            HUMAN_RECORDING_LABEL
-            if value == "human_recording"
-            else labels.get(value, value)
-        ),
+        index=source_options.index(current) if current in source_options else None,
+        placeholder=f"{legacy_label} (origen guardado)",
+        format_func=AUDIO_SOURCE_LABELS.__getitem__,
         key=source_key,
         disabled=disabled,
     )
-    if selected != utterance.audio_source_kind:
-        needs_confirmation = (
-            utterance.audio_source_kind == "human_recording"
-            and utterance.human_recording is not None
-            and selected != "human_recording"
-        )
-        if needs_confirmation:
+    if selected is not None and selected != current:
+        change_source = True
+        delete_recording = False
+        if current == "human_recording" and utterance.human_recording is not None:
             st.warning("Esta intervención utiliza una grabación humana.")
             action = st.radio(
                 "Al cambiar el origen",
@@ -3328,43 +4170,45 @@ def _render_utterance_audio_source(
                 key=f"human-source-action-{utterance.utterance_id}",
                 disabled=disabled,
             )
-            if st.button(
+            change_source = st.button(
                 "Confirmar cambio de origen",
                 key=f"human-source-confirm-{utterance.utterance_id}",
                 disabled=disabled,
-            ):
-                if action == "cancelar":
-                    _request_project_widget_reset()
-                    st.rerun()
-                directory = _ensure_saved(store)
-                set_utterance_audio_source(
-                    project,
-                    directory,
-                    utterance.utterance_id,
-                    selected,
-                    delete_preserved_recording=action == "eliminar",
-                )
-                store.save(project, directory, sync_directory_name=False)
-                _reset_artifacts()
+            )
+            if change_source and action == "cancelar":
                 _request_project_widget_reset()
                 st.rerun()
-        else:
+            delete_recording = action == "eliminar"
+        if change_source:
+            defaults = None
+            if selected != "human_recording":
+                speaker = project.speaker(utterance.speaker_id)
+                config = effective_speaker_tts_config(project, speaker, provider_id=selected)
+                if not config.voice_id:
+                    defaults = _default_provider_config(project, diagnostics, selected)
             directory = _ensure_saved(store)
             set_utterance_audio_source(
                 project,
                 directory,
                 utterance.utterance_id,
                 selected,
+                delete_preserved_recording=delete_recording,
+                tts_defaults=defaults,
             )
             store.save(project, directory, sync_directory_name=False)
             _reset_artifacts()
             _request_project_widget_reset()
             st.rerun()
 
-    if utterance.audio_source_kind == "human_recording":
+    if current == "kitten":
+        detail = _provider_diagnostics(diagnostics).get("kitten")
+        if detail is None or (
+            not detail.status.available and detail.status.state != ProviderState.BUSY
+        ):
+            st.warning(KITTEN_UNAVAILABLE_MESSAGE)
+    if current == "human_recording":
         st.info(
-            "Esta intervención utiliza una grabación humana; "
-            "la generación TTS está desactivada."
+            "Esta intervención utiliza una grabación humana; la generación TTS está desactivada."
         )
         _render_human_recording(
             project,
@@ -3409,7 +4253,7 @@ def _render_utterances(
             project, utterance, directory, capabilities
         )
         speaker = project.speaker(utterance.speaker_id)
-        color = COLORS.get(speaker.color_key, COLORS["accent"])
+        color = speaker.visual_color
         with st.container(border=True, key=f"utterance-card-{utterance.utterance_id}"):
             st.markdown(
                 f'<div class="speaker-rule" style="background:{color}"></div>'
@@ -3502,21 +4346,43 @@ def _render_utterances(
             utterance_capabilities, audio = _utterance_capabilities(
                 project, utterance, directory, capabilities
             )
-            if utterance_capabilities.can_play and audio:
-                with st.expander("Escuchar"):
-                    st.audio(str(audio), format="audio/wav")
+            provenance = utterance.synthesis_provenance
+            if (
+                lifecycle is UtteranceLifecycle.READY
+                and provenance
+                and provenance.provider_id == "kitten"
+            ):
+                raw = (
+                    directory / "audio" / "raw" / audio.name
+                    if directory is not None and audio is not None
+                    else None
+                )
+                native_rate = (
+                    f"{probe_audio(raw).sample_rate / 1000:g} kHz"
+                    if raw is not None and raw.is_file()
+                    else "no conservado"
+                )
+                st.caption(
+                    "Motor: KittenTTS · "
+                    f"Modelo: {(provenance.model_id or '').rsplit('/', 1)[-1]} · "
+                    f"Voz: {provenance.voice_id or 'sin dato'} · "
+                    f"Duración: {utterance.duration_seconds or 0:.3f} s · "
+                    f"Audio original: {native_rate} · "
+                    f"WAV para maestro: {provenance.sample_rate / 1000:g} kHz · "
+                    "Estado: listo"
+                )
             actions = st.columns([1.25, 1, 1, 0.5, 0.5, 0.9, 0.9])
             generate_label = (
-                "Forzar regeneración"
+                "Regenerar audio"
                 if lifecycle is UtteranceLifecycle.READY
-                else "Regenerar"
+                else "Regenerar audio"
                 if lifecycle
                 in {
                     UtteranceLifecycle.DIRTY,
                     UtteranceLifecycle.ERROR,
                     UtteranceLifecycle.MISSING,
                 }
-                else "Generar"
+                else "Generar audio"
             )
             if actions[0].button(
                 generate_label,
@@ -3587,6 +4453,27 @@ def _render_utterances(
                 )
                 _reset_artifacts()
                 st.rerun()
+            if utterance_capabilities.can_play and audio:
+                with st.expander("Escuchar"):
+                    st.audio(str(audio), format="audio/wav")
+                    if utterance.status == "ready":
+                        digest = _audio_version(audio)
+                        if utterance.approved_audio_sha256 == digest:
+                            st.caption("WAV aprobado")
+                        elif st.button(
+                            "Aprobar WAV", key=f"approve-audio-{utterance.utterance_id}"
+                        ):
+                            utterance.approved_audio_sha256 = digest
+                            _ensure_saved(store)
+                            st.rerun()
+            _render_utterance_video(
+                project,
+                utterance,
+                store,
+                _valid_ready_audio(directory, utterance) if utterance.status == "ready" else None,
+                disabled=not utterance_capabilities.can_edit,
+                ffmpeg_available=bool(diagnostics["ffmpeg"]),
+            )
             if st.button(
                 "＋ Insertar después",
                 key=f"insert-after-{utterance.utterance_id}",
@@ -3615,11 +4502,7 @@ def _render_global_actions(
         project_dir,
         create_provider_registry(paths.root),
         global_rules=st.session_state.global_pronunciation_rules,
-        execution_mode=(
-            "cpu"
-            if st.session_state.get("qwen_cpu_emergency_confirmed")
-            else "cuda"
-        ),
+        execution_mode=("cpu" if st.session_state.get("qwen_cpu_emergency_confirmed") else "cuda"),
     )
     summary_columns = st.columns(6)
     for column, label, value in zip(
@@ -3674,9 +4557,7 @@ def _render_global_actions(
                 f"Omitidas MISSING: {previous_result.lifecycle.missing}"
             )
         failures = [
-            item
-            for item in previous_result.items
-            if item.status is BatchSynthesisStatus.FAILED
+            item for item in previous_result.items if item.status is BatchSynthesisStatus.FAILED
         ]
         if failures:
             with st.expander("Ver fallos de la última generación"):
@@ -3704,15 +4585,11 @@ def _render_global_actions(
     can_generate_all = len(all_nonempty) == len(project.utterances) and bool(all_nonempty)
 
     def providers_available(utterance_ids: list[str]) -> bool:
-        selected = [
-            item for item in project.utterances if item.utterance_id in utterance_ids
-        ]
+        selected = [item for item in project.utterances if item.utterance_id in utterance_ids]
         return all(
             True
             if item.audio_source_kind == "human_recording"
-            else capabilities.provider_available(
-                effective_tts_config(project, item).provider
-            )
+            else capabilities.provider_available(effective_tts_config(project, item).provider)
             for item in selected
         )
 
@@ -3720,10 +4597,7 @@ def _render_global_actions(
     if controls[0].button(
         "Generar pendientes",
         type="primary",
-        disabled=(
-            summary.pending == 0
-            or capabilities.has_active_synthesis
-        ),
+        disabled=(summary.pending == 0 or capabilities.has_active_synthesis),
         use_container_width=True,
     ):
         _run_pending_generation(project, store, paths)
@@ -3801,6 +4675,10 @@ def _render_global_actions(
                     mime="audio/mpeg",
                     use_container_width=True,
                 )
+    include_video_assets = st.checkbox(
+        "Incluir videos de fondo en el próximo ZIP (puede aumentar mucho su tamaño)",
+        key="video-zip-include-assets",
+    )
     if st.button(
         "Exportar proyecto ZIP",
         disabled=not capabilities.can_export_project,
@@ -3815,6 +4693,7 @@ def _render_global_actions(
                 destination,
                 master_wav=master if master and master.is_file() else None,
                 master_mp3=mp3 if mp3 and mp3.is_file() else None,
+                include_video_assets=include_video_assets,
             )
             st.session_state.project_zip = str(destination)
             st.toast("Proyecto portable listo")
@@ -3853,6 +4732,354 @@ def _render_global_actions(
         on_click="ignore",
         use_container_width=True,
     )
+
+
+def _video_contrast(first: str, second: str) -> float:
+    def luminance(color: str) -> float:
+        channels = [int(color[pos : pos + 2], 16) / 255 for pos in (1, 3, 5)]
+        linear = [
+            value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+            for value in channels
+        ]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    a, b = sorted((luminance(first), luminance(second)), reverse=True)
+    return (a + 0.05) / (b + 0.05)
+
+
+@st.cache_data(show_spinner=False, max_entries=32)
+def _cached_style_preview(options: WaveOptions, background: str) -> bytes:
+    return synthetic_preview_gif(options, background)
+
+
+def _text_layout_controls(layout: TextOverlaySettings, key: str) -> TextOverlaySettings:
+    columns = st.columns(4)
+    return TextOverlaySettings(
+        x_percent=columns[0].slider(
+            "Posición horizontal (%)", 0, 100, layout.x_percent, key=f"{key}-x"
+        ),
+        y_percent=columns[1].slider(
+            "Posición vertical (%)", 0, 100, layout.y_percent, key=f"{key}-y"
+        ),
+        size_percent=columns[2].slider(
+            "Tamaño (%)", 50, 200, layout.size_percent, key=f"{key}-size"
+        ),
+        opacity_percent=columns[3].slider(
+            "Opacidad (%)", 0, 100, layout.opacity_percent, key=f"{key}-opacity"
+        ),
+    )
+
+
+def _render_dialogue_alpha_preview(project: DialogueProject, *, enabled: bool) -> None:
+    directory = Path(st.session_state.project_dir) if st.session_state.project_dir else None
+    candidates = {
+        item.utterance_id: (item, audio)
+        for item in project.utterances
+        if (audio := _valid_ready_audio(directory, item)) is not None
+    }
+    if not candidates:
+        st.caption("Genera o importa un WAV para probar el fondo transparente.")
+        return
+    with st.expander("Vista previa del fondo transparente"):
+        selected = st.selectbox(
+            "Intervención para previsualizar",
+            list(candidates),
+            format_func=lambda key: (
+                f"{candidates[key][0].order:02d} · "
+                f"{project.speaker(candidates[key][0].speaker_id).name}"
+            ),
+            key="video-preview-alpha-utterance",
+        )
+        item, audio = candidates[selected]
+        signature = (
+            selected, _audio_version(audio), visual_version(project, item, transparent=True)
+        )
+        if st.button(
+            "Previsualizar transparencia", key="video-preview-alpha", disabled=not enabled
+        ):
+            try:
+                assert directory is not None
+                clip = render_utterance_preview(project, directory, selected, transparent=True)
+                st.session_state.video_preview = (signature, clip)
+            except (OSError, RuntimeError, ValueError) as exc:
+                st.error(f"No se pudo preparar la vista previa: {exc}")
+        preview = st.session_state.video_preview
+        if preview and preview[0] == signature:
+            _transparent_preview(preview[1], "video-dialogue-preview-alpha", loop=True)
+
+
+def _render_video_section(
+    project: DialogueProject, store: ProjectStore, diagnostics: dict[str, object]
+) -> None:
+    st.markdown("## Video del diálogo")
+    st.caption("Genera un MP4 o una superposición WebM a partir del WAV maestro.")
+    settings = project.video_settings
+    before = vars(settings).copy()
+    settings.aspect = st.selectbox(
+        "Relación de aspecto",
+        ["16:9", "9:16"],
+        index=["16:9", "9:16"].index(settings.aspect),
+        key="video-aspect",
+    )
+    resolutions = (
+        [(1920, 1080), (1280, 720), (640, 360)]
+        if settings.aspect == "16:9"
+        else [(1080, 1920), (720, 1280), (360, 640)]
+    )
+    current_resolution = (settings.width, settings.height)
+    resolution = st.selectbox(
+        "Resolución",
+        resolutions,
+        index=resolutions.index(current_resolution) if current_resolution in resolutions else 0,
+        format_func=lambda item: f"{item[0]} × {item[1]}",
+        key=f"video-resolution-{settings.aspect}",
+    )
+    settings.width, settings.height = resolution
+    settings.fps = st.selectbox(
+        "Fotogramas por segundo",
+        [24, 25, 30, 60],
+        index=[24, 25, 30, 60].index(settings.fps),
+        key="video-fps",
+    )
+    background_type = st.selectbox(
+        "Tipo de fondo",
+        list(BACKGROUND_TYPES),
+        index=list(BACKGROUND_TYPES).index(settings.effective_background_type),
+        format_func=BACKGROUND_TYPES.__getitem__,
+        key="video-background-type",
+    )
+    if background_type != settings.effective_background_type:
+        settings.background_type = background_type
+        settings.show_background_video = background_type == "custom"
+    settings.background_color = st.color_picker(
+        "Color de fondo del MP4" if background_type == "transparent" else "Color de fondo",
+        settings.background_color,
+        key="video-background-color",
+    ).upper()
+    cols = st.columns(3)
+    settings.show_wave = cols[0].checkbox(
+        "Mostrar onda animada", settings.show_wave, key="video-show-wave"
+    )
+    settings.show_names = cols[1].checkbox(
+        "Mostrar nombres", settings.show_names, key="video-show-names"
+    )
+    settings.show_subtitles = cols[2].checkbox(
+        "Mostrar subtítulos", settings.show_subtitles, key="video-show-subtitles"
+    )
+    show_names = settings.show_names or any(item.video_show_name for item in project.utterances)
+    show_subtitles = settings.show_subtitles or any(
+        item.video_show_subtitle for item in project.utterances
+    )
+    if show_names:
+        with st.expander("Posición, tamaño y opacidad del nombre"):
+            settings.name_layout = _text_layout_controls(settings.name_layout, "video-name")
+    if show_subtitles:
+        with st.expander("Posición, tamaño y opacidad de los subtítulos"):
+            settings.subtitle_layout = _text_layout_controls(
+                settings.subtitle_layout, "video-subtitle"
+            )
+    if (show_names or show_subtitles) and background_type == "transparent":
+        settings.transparent_text_boxes = st.checkbox(
+            "Añadir una caja oscura detrás del texto en el WebM",
+            value=settings.transparent_text_boxes,
+            key="video-transparent-text-boxes",
+        )
+    if settings.show_wave or show_names or show_subtitles:
+        settings.use_speaker_colors = st.checkbox(
+            "Usar color de cada hablante",
+            settings.use_speaker_colors,
+            key="video-use-speaker-colors",
+        )
+        settings.wave_color = st.color_picker(
+            "Color general de los elementos",
+            settings.wave_color,
+            key="video-wave-color",
+            disabled=settings.use_speaker_colors,
+        ).upper()
+    if settings.show_wave:
+        settings.wave_style = st.selectbox(
+            "Estilo de visualización del audio",
+            list(WAVE_STYLES),
+            index=list(WAVE_STYLES).index(settings.wave_style),
+            format_func=lambda value: WAVE_STYLE_LABELS[value],
+            key="video-wave-style",
+        )
+        sliders = st.columns(4)
+        settings.wave_width_percent = sliders[0].slider(
+            "Ancho de onda (%)", 20, 100, settings.wave_width_percent, key="video-wave-width"
+        )
+        settings.wave_height_percent = sliders[1].slider(
+            "Alto de onda (%)", 8, 50, settings.wave_height_percent, key="video-wave-height"
+        )
+        settings.wave_y_percent = sliders[2].slider(
+            "Posición vertical (%)", 0, 100, settings.wave_y_percent, key="video-wave-y"
+        )
+        settings.wave_x_percent = sliders[3].slider(
+            "Posición horizontal (%)", 0, 100, settings.wave_x_percent, key="video-wave-x"
+        )
+        visual = st.columns(3)
+        settings.wave_opacity = visual[0].slider(
+            "Opacidad (%)", 20, 100, settings.wave_opacity, key="video-wave-opacity"
+        )
+        settings.wave_amplitude_percent = visual[1].slider(
+            "Altura máxima de amplitud (%)",
+            10,
+            100,
+            settings.wave_amplitude_percent,
+            key="video-wave-amplitude",
+        )
+        settings.wave_amplitude_scale = visual[2].selectbox(
+            "Escala de amplitud",
+            ["lin", "sqrt", "cbrt", "log"],
+            index=["lin", "sqrt", "cbrt", "log"].index(settings.wave_amplitude_scale),
+            format_func=lambda value: {
+                "lin": "Lineal",
+                "sqrt": "Raíz cuadrada",
+                "cbrt": "Raíz cúbica",
+                "log": "Logarítmica",
+            }[value],
+            key="video-wave-scale",
+        )
+        if settings.wave_style == "point":
+            settings.wave_point_size = st.slider(
+                "Tamaño de puntos (px)",
+                1,
+                8,
+                settings.wave_point_size,
+                key="video-point-size",
+            )
+        elif settings.wave_style in {"line", "p2p", "cline", "continuous"}:
+            settings.wave_line_width = st.slider(
+                "Grosor de línea (px)",
+                1,
+                6,
+                settings.wave_line_width,
+                key="video-line-width",
+            )
+        elif settings.wave_style in {"bars", "bars_symmetric"}:
+            bars = st.columns(2)
+            settings.wave_bar_width = bars[0].slider(
+                "Anchura de barras (px)",
+                2,
+                30,
+                settings.wave_bar_width,
+                key="video-bar-width",
+            )
+            settings.wave_bar_gap = bars[1].slider(
+                "Separación entre barras (px)",
+                0,
+                30,
+                settings.wave_bar_gap,
+                key="video-bar-gap",
+            )
+        preview_color = (
+            project.speakers[0].visual_color if settings.use_speaker_colors else settings.wave_color
+        )
+        options = WaveOptions.from_settings(settings, preview_color)
+        preview_panel = st.expander(
+            "Comparar los siete estilos · señal sintética local",
+            key="video-style-comparison",
+            on_change="rerun",
+        )
+        if preview_panel.open:
+            with preview_panel:
+                st.caption(
+                    "Estas muestras usan la misma señal sintética para comparar los estilos."
+                )
+                for style in WAVE_STYLES:
+                    sample = replace(options, style=style)
+                    st.image(
+                        _cached_style_preview(sample, settings.background_color),
+                        caption=WAVE_STYLE_LABELS[style],
+                        width=480,
+                    )
+    if background_type == "custom":
+        policies = st.columns(2)
+        settings.video_fit = policies[0].selectbox(
+            "Ajuste del video",
+            ["contain", "cover"],
+            index=["contain", "cover"].index(settings.video_fit),
+            format_func=lambda value: (
+                "Ajustar sin deformar" if value == "contain" else "Rellenar y recortar"
+            ),
+            key="video-fit",
+        )
+        settings.short_video = policies[1].selectbox(
+            "Si el video es corto",
+            ["loop", "hold"],
+            index=["loop", "hold"].index(settings.short_video),
+            format_func=lambda value: "Repetir" if value == "loop" else "Mantener último fotograma",
+            key="video-short-policy",
+        )
+    settings.include_webm_audio = st.checkbox(
+        "Incluir audio en el WebM", settings.include_webm_audio, key="video-webm-include-audio"
+    )
+    if vars(settings) != before:
+        _invalidate_visual_exports(project)
+        st.rerun()
+    colors = [speaker.visual_color.upper() for speaker in project.speakers]
+    if len(colors) != len(set(colors)):
+        st.info("Dos hablantes comparten color; el MP4 se puede generar igualmente.")
+    available = bool(diagnostics["ffmpeg"])
+    blocked = GLOBAL_SYNTHESIS_COORDINATOR.active is not None
+    if background_type == "transparent":
+        _render_dialogue_alpha_preview(project, enabled=available and not blocked)
+    else:
+        for speaker in project.speakers:
+            background = speaker.video_background_color or settings.background_color
+            if _video_contrast(speaker.visual_color, background) < 3:
+                st.warning(
+                    f"El color de {speaker.name} tiene poco contraste sobre el fondo elegido."
+                )
+    master = Path(st.session_state.master_wav) if st.session_state.master_wav else None
+    ready = bool(master and master.is_file() and diagnostics["ffmpeg"])
+    webm_ready = ready
+    if not settings.include_webm_audio:
+        directory = Path(st.session_state.project_dir) if st.session_state.project_dir else None
+        webm_ready = available and bool(project.utterances) and all(
+            _valid_ready_audio(directory, item) is not None for item in project.utterances
+        )
+    if not available:
+        st.caption("FFmpeg y FFprobe son necesarios para exportar el video.")
+    elif not ready:
+        st.caption("Usa «Construir diálogo» para preparar el WAV maestro de los videos con audio.")
+    actions = st.columns(2)
+    for column, transparent, label, button, suffix, state_key in (
+        (actions[0], False, "MP4", "Generar video del diálogo", "", "video_mp4"),
+        (actions[1], True, "WebM", "Generar WebM transparente del diálogo", "-webm", "video_webm"),
+    ):
+        can_export = webm_ready if transparent else ready
+        if not column.button(
+            button, key=f"video-build{suffix}", disabled=not can_export or blocked
+        ):
+            continue
+        progress_bar = st.progress(0, text="Preparando video local")
+        try:
+            directory = _ensure_saved(store)
+            destination = build_dialogue_video(
+                project,
+                directory,
+                master,
+                transparent=transparent,
+                include_audio=not transparent or settings.include_webm_audio,
+                progress=lambda done, total, message, bar=progress_bar: bar.progress(
+                    done / total, text=message
+                ),
+            )
+            st.session_state[state_key] = str(destination)
+            st.success(f"{label} local validado")
+        except (OSError, RuntimeError, ValueError) as exc:
+            st.error(f"No se pudo construir el video: {exc}")
+        finally:
+            progress_bar.empty()
+    video = Path(st.session_state.video_mp4) if st.session_state.video_mp4 else None
+    if video and video.is_file():
+        st.video(str(video))
+        _video_download(video, "Descargar MP4", "video-download")
+    overlay = Path(st.session_state.video_webm) if st.session_state.video_webm else None
+    if overlay and overlay.is_file():
+        _transparent_preview(str(overlay), "video-dialogue-export-alpha")
+        _video_download(overlay, "Descargar WebM transparente para OBS", "video-download-webm")
 
 
 def main() -> None:
@@ -3895,9 +5122,11 @@ def main() -> None:
     st.divider()
     _render_voice_profiles(project, diagnostics, capabilities)
     st.divider()
-    _render_speakers(project, paths, diagnostics, capabilities)
+    _render_speakers(project, paths, store, diagnostics, capabilities)
     _render_qwen_gallery(project, paths, diagnostics, capabilities)
     st.divider()
     _render_utterances(project, store, paths, diagnostics, capabilities)
     st.divider()
     _render_global_actions(project, store, paths, diagnostics)
+    st.divider()
+    _render_video_section(project, store, diagnostics)

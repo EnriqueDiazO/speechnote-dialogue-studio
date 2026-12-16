@@ -2,8 +2,20 @@
 
 from __future__ import annotations
 
+import sys
+from importlib.metadata import PackageNotFoundError, version
+
 from .audio import has_ffmpeg
+from .kitten_client import (
+    KittenBackendManager,
+    KittenClientConfig,
+    KittenClientError,
+    cached_spanish_model,
+    inspect_kitten_runtime,
+    print_kitten_status,
+)
 from .paths import AppPaths, resolve_music_dir
+from .qwen_client import QwenBackendManager, QwenClientError
 from .recovery import inspect_interrupted_synthesis
 from .speechnote import (
     SpeechNoteError,
@@ -18,6 +30,11 @@ from .storage import ProjectStore
 
 def main() -> int:
     print("SpeechNote Dialogue Studio · diagnóstico")
+    print(f"Python principal: {sys.executable} ({sys.version.split()[0]})")
+    try:
+        print(f"Streamlit: {version('streamlit')}")
+    except PackageNotFoundError:
+        print("Streamlit: no instalado en el entorno principal")
     print(f"Flatpak: {'disponible' if check_flatpak() else 'no disponible'}")
     installed = check_speechnote_installed()
     print(f"Speech Note: {'instalado' if installed else 'no instalado'}")
@@ -46,6 +63,26 @@ def main() -> int:
         print("Voces TTS: diagnóstico omitido (Speech Note está cerrado)")
 
     paths = AppPaths(music_dir)
+    try:
+        kitten_config = KittenClientConfig.from_env()
+        kitten, onnx = inspect_kitten_runtime(kitten_config)
+        print(f"Runtime KittenTTS: {kitten_config.python}")
+        print(f"kittenml: {kitten} · ONNX Runtime: {onnx}")
+        print(
+            f"Modelo nano español en caché: {'sí' if cached_spanish_model(kitten_config) else 'no'}"
+        )
+    except (KittenClientError, ValueError) as exc:
+        print(f"KittenTTS: {exc}")
+    else:
+        print_kitten_status(KittenBackendManager(paths.root, kitten_config))
+    try:
+        qwen = QwenBackendManager(paths).status()
+    except (OSError, QwenClientError, ValueError) as exc:
+        print(f"Qwen opcional: no disponible ({exc})")
+    else:
+        state = qwen.get("state", "offline")
+        availability = "disponible" if qwen.get("ok") else "no disponible"
+        print(f"Qwen opcional: {availability} ({state})")
     store = ProjectStore(paths)
     generating = 0
     valid = 0

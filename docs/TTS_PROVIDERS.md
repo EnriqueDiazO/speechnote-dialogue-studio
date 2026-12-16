@@ -10,7 +10,8 @@ UI / service.py
       ▼
 ProviderRegistry → TTSProvider
                       ├── SpeechNoteProvider → speechnote.py → CLI Flatpak
-                      └── QwenProvider       → qwen_client.py → servicio → worker aislado
+                      ├── QwenProvider       → qwen_client.py → servicio → worker aislado
+                      └── KittenProvider     → kitten_client.py → servicio ONNX CPU
 ```
 
 Las grabaciones humanas siguen siendo una fuente de audio independiente. No implementan
@@ -39,17 +40,18 @@ instrucción, CPU u otro control que el proveedor no anuncie produce
 
 ## Capacidades reales
 
-| Capacidad | Speech Note 4.8.4 | Qwen 0.6B CustomVoice |
-|---|---:|---:|
-| Síntesis | sí | sí |
-| Selección de modelo | sí | no; variante fija |
-| Catálogo/selección de voz separado | no | sí |
-| Selección de idioma | no | sí |
-| Seed y sampling | no | sí |
-| Instrucciones | no | no en la variante 0.6B |
-| VoiceDesign / clonación | no | no |
-| Requiere GPU normalmente | no | sí |
-| CPU de emergencia controlada | no | sí |
+| Capacidad | Speech Note 4.8.4 | Qwen 0.6B CustomVoice | KittenTTS 2 nano |
+|---|---:|---:|---:|
+| Síntesis | sí | sí | sí |
+| Selección de modelo | sí | no; variante fija | sí; solo nano instalado |
+| Catálogo/selección de voz separado | no | sí | sí; catálogo español dinámico |
+| Selección de idioma | no | sí | español fijo en esta UI |
+| Velocidad | no | no | sí |
+| Seed y sampling | no | sí | no |
+| Instrucciones | no | no en la variante 0.6B | no |
+| VoiceDesign / clonación | no | no | no |
+| Requiere GPU normalmente | no | sí | no |
+| CPU de emergencia controlada | no | sí | CPU como modo normal |
 
 Speech Note llama “modelos TTS” a las selecciones que la aplicación puede listar y activar al
 sintetizar. Su CLI no ofrece un catálogo separado y fiable de voces; por eso
@@ -60,17 +62,22 @@ Las capacidades Qwen se consultan al servicio cuando está disponible y usan el 
 de la variante instalada cuando se trabaja con una dependencia inyectada. `QwenProvider` no
 importa Torch, no carga pesos y no altera el preflight ni las políticas CPU/GPU.
 
+KittenTTS usa `kittenml 0.9.8` con ONNX en un entorno aislado. Su catálogo español procede de
+`available_voices["es"]`, el servicio no descarga modelos al arrancar y el control de velocidad
+envía el parámetro real `speed`. El audio nativo es 24 kHz; la normalización a 48 kHz pertenece
+al pipeline compartido. Véase [KITTENTTS.md](KITTENTTS.md).
+
 ## Registro y selección
 
 `ProviderRegistry` es explícito y conserva orden. `create_provider_registry()` registra primero
-`speechnote` —el proveedor local recomendado— y después `qwen`. No hay autodiscovery ni entry
+`speechnote` —el proveedor local recomendado—, después `qwen` y `kitten`. No hay autodiscovery ni entry
 points.
 
 Los proyectos conservan la selección explícita del usuario. El servicio obtiene exactamente el ID
 configurado y llama a ese proveedor; si falta o falla, informa el error. Nunca cambia a otro motor
 como fallback silencioso.
 
-El esquema continúa en versión 2. Los IDs integrados siguen siendo `speechnote` y `qwen`, y los
+El esquema actual es la versión 4. Los IDs integrados son `speechnote`, `qwen` y `kitten`, y los
 proyectos antiguos sin bloque `tts` continúan resolviéndose como Speech Note. La persistencia
 acepta además cualquier ID estable con formato `^[a-z][a-z0-9_-]*$`; un ID aún no registrado se
 conserva y se muestra como no disponible, pero falla cerrado al intentar sintetizar.
@@ -81,10 +88,11 @@ Los selectores generales de proveedor, modelo/voz, idioma, instrucción y sampli
 partir de `ProviderDiagnostic` y `ProviderCapabilities`. Registrar un proveedor con una voz y un
 idioma hace aparecer esos controles sin añadir una rama por nombre en la UI principal.
 
-Hay dos superficies deliberadamente específicas:
+Hay tres superficies deliberadamente específicas:
 
 - el panel de seguridad, ciclo de vida y diagnóstico GPU de Qwen;
 - la galería comparativa Qwen y el botón para abrir Speech Note.
+- el estado, inicio seguro, modelo y catálogo dinámico de KittenTTS.
 
 Son operaciones propias de esos backends, no decisiones generales de síntesis.
 
@@ -98,17 +106,17 @@ Son operaciones propias de esos backends, no decisiones generales de síntesis.
 6. Si necesita una operación realmente exclusiva —no un control TTS común— añade una sección UI
    pequeña y aislada.
 
-No se necesita cambiar `service.py`, el modelo de intervención ni los controles generales para un
-proveedor que use los campos comunes actuales. Un control nuevo que también deba persistirse sí
-requiere ampliar deliberadamente `SpeakerTTSConfig`, su override y sus tests; O2 no introduce
-campos especulativos para capacidades que ningún backend actual ofrece.
+Un proveedor que use los campos comunes puede registrarse sin cambiar el flujo editorial.
+KittenTTS requirió añadir el modelo y la velocidad a `SpeakerTTSConfig` y su override porque
+ambos valores forman parte de la identidad de una síntesis; los campos son opcionales para
+conservar intactos los proyectos anteriores.
 
 ## Pruebas
 
 La suite normal usa adapters y clientes falsos; no abre Speech Note ni carga el modelo Qwen. Los
 tests cubren el protocolo, el registro, traducciones de ambos adapters, rechazo por capacidades,
-selección sin fallback, bypass humano, compatibilidad del esquema y UI con un tercer proveedor
-simulado.
+selección sin fallback, bypass humano, compatibilidad del esquema, KittenTTS y UI con un tercer
+proveedor simulado.
 
 La prueba manual de Speech Note debe construir el registro, obtener `speechnote` y enviar un
 `SynthesisRequest` a una ruta controlada. Qwen real se valida por separado sólo cuando se dispone

@@ -36,10 +36,7 @@ def individual_export_filename(
         raise ValueError("El número de intervención debe ser positivo")
     project_slug = slugify(project_title).replace("-", "_")
     speaker_slug = slugify(speaker_name).replace("-", "_")
-    return (
-        f"{project_slug}_intervencion_{order:02d}_{speaker_slug}."
-        f"{normalized_extension}"
-    )
+    return f"{project_slug}_intervencion_{order:02d}_{speaker_slug}.{normalized_extension}"
 
 
 def individual_export_widget_key(utterance_id: str, extension: str) -> str:
@@ -75,9 +72,7 @@ def is_mp3_file(path: Path) -> bool:
             header = handle.read(3)
     except OSError:
         return False
-    return header == b"ID3" or (
-        len(header) >= 2 and header[0] == 0xFF and header[1] & 0xE0 == 0xE0
-    )
+    return header == b"ID3" or (len(header) >= 2 and header[0] == 0xFF and header[1] & 0xE0 == 0xE0)
 
 
 def individual_wav_source(source_wav: Path) -> Path:
@@ -185,9 +180,7 @@ def _render_speaker_voice(project: DialogueProject, speaker: SpeakerProfile) -> 
 
 
 def render_export_readme(project: DialogueProject) -> str:
-    voices = "\n".join(
-        _render_speaker_voice(project, speaker) for speaker in project.speakers
-    )
+    voices = "\n".join(_render_speaker_voice(project, speaker) for speaker in project.speakers)
     return (
         f"# {project.title}\n\n"
         "Proyecto portable de SpeechNote Dialogue Studio.\n\n"
@@ -246,6 +239,7 @@ def build_manifest(
         "pending_utterance_ids": pending_ids,
         "pause_ms": project.pause_ms,
         "human_recordings": human_recordings,
+        "video_settings": project_data["video_settings"],
         "files": sorted(files, key=lambda item: item["path"]),
     }
 
@@ -267,6 +261,7 @@ def export_project_zip(
     *,
     master_wav: Path | None = None,
     master_mp3: Path | None = None,
+    include_video_assets: bool = False,
     allow_overwrite: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
     project.validate(require_utterance=True)
@@ -284,6 +279,23 @@ def export_project_zip(
     payloads: dict[str, bytes] = {}
     sources: dict[str, Path] = {}
     entries: list[dict[str, Any]] = []
+    visual_refs = sorted(
+        {
+            relative
+            for relative in (
+                *(speaker.default_video_relative_path for speaker in portable.speakers),
+                *(utterance.video_relative_path for utterance in portable.utterances),
+            )
+            if relative
+        }
+    )
+    if include_video_assets:
+        for relative in visual_refs:
+            if not relative.startswith("video/assets/"):
+                raise ValueError("El video visual no pertenece a la carpeta de recursos")
+            source = _safe_source(project_dir / relative, project_dir)
+            sources[relative] = source
+            entries.append(_file_entry(relative, "video-background", source=source))
     for utterance in portable.utterances:
         recording = utterance.human_recording
         if recording is not None:
@@ -360,7 +372,15 @@ def export_project_zip(
 
     script_text = render_script_text(portable).encode("utf-8")
     script_markdown = render_script_markdown(portable).encode("utf-8")
-    readme = render_export_readme(portable).encode("utf-8")
+    readme_text = render_export_readme(portable)
+    if visual_refs:
+        readme_text += "\n## Recursos visuales\n\n" + (
+            "Los videos referenciados están incluidos.\n"
+            if include_video_assets
+            else "Los videos referenciados no se incluyen en este ZIP. "
+            "Reasígnalos antes de renderizar.\n"
+        )
+    readme = readme_text.encode("utf-8")
     payloads["script/dialogue.txt"] = script_text
     payloads["script/dialogue.md"] = script_markdown
     payloads["README.md"] = readme
@@ -397,6 +417,8 @@ def export_project_zip(
     payloads["project.json"] = project_json
     entries.append(_file_entry("project.json", "project", data=project_json))
     manifest = build_manifest(portable, entries)
+    manifest["video_assets_included"] = include_video_assets
+    manifest["video_asset_references"] = visual_refs
     manifest_json = deterministic_json(manifest).encode("utf-8")
     payloads["manifest.json"] = manifest_json
     atomic_write_text(project_dir / "manifest.json", manifest_json.decode("utf-8"))

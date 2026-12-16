@@ -114,8 +114,9 @@ def test_provider_settings_persist_without_transient_backend_state(tmp_path: Pat
     )
 
 
-def test_schema_one_project_migrates_in_memory_with_effective_audio_source(
-    tmp_path: Path,
+@pytest.mark.parametrize("schema_version", [1, SCHEMA_VERSION])
+def test_missing_audio_source_inherits_effective_provider_in_memory(
+    tmp_path: Path, schema_version: int
 ) -> None:
     store = ProjectStore(AppPaths(tmp_path / "Music"))
     project = DialogueProject.new()
@@ -125,7 +126,7 @@ def test_schema_one_project_migrates_in_memory_with_effective_audio_source(
         language="spanish",
     )
     data = project.to_dict()
-    data["schema_version"] = 1
+    data["schema_version"] = schema_version
     for utterance in data["utterances"]:
         utterance.pop("audio_source_kind", None)
         utterance.pop("human_recording", None)

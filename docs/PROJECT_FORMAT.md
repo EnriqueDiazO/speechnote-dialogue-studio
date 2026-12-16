@@ -18,16 +18,22 @@ El objeto raíz contiene:
   puntuación.
 - `pronunciation_rules`: sólo reglas creadas o modificadas por el usuario en este proyecto.
 - `voice_profiles`: biblioteca portable de perfiles de voz del proyecto.
+- `video_settings`: resolución, FPS, fondo, onda, nombres, subtítulos y políticas de video.
 - `created_at`, `updated_at`: marcas ISO 8601.
 
 Cada hablante contiene `speaker_id`, `name`, `model_id`, `model_label`, `color_key`, `enabled` y el
 `voice_profile_id` opcional. `model_id` y `model_label` se conservan para lectores antiguos. El
-campo opcional `tts`
-es la configuración vigente:
+campo `visual_color` guarda el color de identificación y de onda (`#RRGGBB`); el opcional
+`default_video_relative_path` apunta a `video/assets/`. `wave_override` conserva sólo los
+parámetros visuales personalizados del hablante. Su ausencia hereda el proyecto. El
+campo opcional `video_background_color` cambia el fondo sólido de ese hablante. `tts` guarda
+la configuración de voz vigente:
 
-- `provider`: ID estable del proveedor; los integrados son `speechnote` y `qwen`;
+- `provider`: ID estable del proveedor; los integrados son `speechnote`, `qwen` y `kitten`;
+- `model_id`: modelo explícito cuando el proveedor lo necesita; se omite si está vacío;
 - `voice_id`, `voice_label`;
 - `language`;
+- `speed`: velocidad numérica si el backend la ofrece; se omite en proyectos antiguos;
 - `generation_options`: sólo sampling numérico soportado;
 - `instruction_text`: reservado para un modelo futuro que anuncie `supports_instruct`; se omite
   en la configuración actual 0.6B.
@@ -51,9 +57,29 @@ el usuario guarda explícitamente.
 
 Cada intervención contiene `utterance_id`, `order`, `speaker_id`, `text` y su alias portable
 `written_text`,
+`video_mode` (`speaker`, `custom` o `none`), `video_relative_path` opcional y `wave_override`
+opcional. El estilo efectivo aplica primero los ajustes generales, luego los del hablante y por
+último los de la intervención. Los campos ausentes heredan el nivel anterior. Los proyectos
+anteriores sin esos campos se abren con visualización predeterminada y sin videos externos.
+
+La intervención puede guardar `video_background_color`, `video_show_name`, `video_show_subtitle`
+y `approved_audio_sha256` para la toma que se revisó. `video` es un registro independiente del
+WAV con `relative_path` en `exports/`, `source_audio_version` (SHA-256 del WAV), `visual_version`
+(SHA-256 de los ajustes efectivos), `style` y `color`. `video_webm` usa los mismos campos y
+conserva el vínculo con la exportación transparente de forma independiente. Una discrepancia
+identifica una versión anterior que permanece disponible. Las exportaciones individuales se
+descargan por separado del ZIP.
+
+`video_settings.background_type` admite `solid`, `custom` y `transparent`. Si el campo está
+ausente, se interpreta el valor guardado de `show_background_video`. `name_layout` y
+`subtitle_layout` guardan posición, escala de tamaño y opacidad. `include_webm_audio` es verdadero
+por defecto y `transparent_text_boxes` es falso por defecto.
+
+El resto de la intervención contiene
 `audio_relative_path`, `duration_seconds`, `sha256`, `status`, `error_message`, `created_at` y
 `updated_at`. Puede contener `tts_override` y el alias legacy `audio_fingerprint`. El override admite proveedor,
-voz, idioma, opciones de sampling e instrucción futura; sólo se guardan sus diferencias duraderas.
+modelo, voz, idioma, velocidad, opciones de sampling e instrucción futura; sólo se guardan sus
+diferencias duraderas.
 También puede contener `use_pronunciation_engine`, `manual_spoken_text_override`,
 `utterance_rules`, `spoken_text`, hashes escrito/hablado/de reglas, versión del motor, reglas
 aplicadas y warnings. Los estados persistidos compatibles son `draft`, `generating`, `ready`,
@@ -68,7 +94,7 @@ Un WAV TTS v1/v2 sin provenance se conserva, pero migra como `stale`/`DIRTY`; nu
 abrir. Las reglas completas están en [SYNTHESIS_LIFECYCLE.md](SYNTHESIS_LIFECYCLE.md).
 
 Desde la versión 2, `audio_source_kind` distingue el ID estable del proveedor TTS efectivo y
-`human_recording`. Los valores integrados son `speechnote` y `qwen`. Una
+`human_recording`. Los valores integrados son `speechnote`, `qwen` y `kitten`. Una
 intervención puede conservar `human_recording` con nombre visible, rutas relativas del original y
 del WAV normalizado, tipos y parámetros de audio, tamaños, hashes, duración y fecha de importación.
 Las rutas humanas se limitan a `audio/human/original/` y `audio/human/normalized/`; nunca pueden
@@ -90,8 +116,8 @@ No se admiten rutas absolutas, componentes `..`, symlinks ni bytes de audio dent
 
 ## Audio
 
-Los archivos de `audio/raw/` son las salidas inalteradas del proveedor: Speech Note o Qwen a
-24000 Hz. Los segmentos de `audio/normalized/` usan WAV PCM signed 16-bit little endian, 48000 Hz
+Los archivos de `audio/raw/` son las salidas inalteradas del proveedor; KittenTTS nano y Qwen
+generan 24000 Hz. Los segmentos de `audio/normalized/` usan WAV PCM signed 16-bit little endian, 48000 Hz
 y un canal. El master se construye con `wave` sobre esos segmentos e inserta silencio sólo entre
 intervenciones.
 
@@ -143,5 +169,9 @@ lista de archivos. Los guiones conservan el texto escrito; la metadata conserva 
 hablado derivado. Cada entrada de
 archivo incluye `path`, `role`, `size`, `sha256`, `media_type` y `duration_seconds` cuando aplica.
 También incluye `human_recordings` con la intervención, nombre original, hashes y duración.
-El orden y las marcas internas del ZIP son deterministas; no se incluyen modelos de voz ni
+Los videos de `video/assets/` se incluyen sólo si el usuario marca la casilla explícita antes de
+crear el ZIP. Por defecto se conservan las referencias y el manifiesto indica que falta incorporar
+esos recursos antes de renderizar una copia extraída. `video_assets_included` y
+`video_asset_references` describen esa decisión. El orden y las marcas internas del ZIP son
+deterministas; no se incluyen modelos de voz ni
 archivos externos, no referenciados o `.partial` del proyecto.

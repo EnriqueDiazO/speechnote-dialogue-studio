@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from streamlit.testing.v1 import AppTest
@@ -8,11 +9,15 @@ from streamlit.testing.v1 import AppTest
 import dialogue_studio.ui as ui
 from dialogue_studio.audio import AudioInfo, has_ffmpeg
 from dialogue_studio.human_recordings import import_human_recording
+from dialogue_studio.kitten_client import DEFAULT_KITTEN_MODEL
+from dialogue_studio.models import DialogueProject, SpeakerTTSConfig, effective_tts_config
 from dialogue_studio.paths import AppPaths
 from dialogue_studio.qwen_gpu_safety import GpuSafetyPolicy
 from dialogue_studio.qwen_preview import QwenPreview
 from dialogue_studio.recovery import LEGACY_BUSY_MESSAGE
+from dialogue_studio.service import add_utterance
 from dialogue_studio.speechnote import TTSModel
+from dialogue_studio.storage import ProjectStore
 from dialogue_studio.synthesis import SynthesisCoordinator
 from dialogue_studio.tts import (
     ProviderCapabilities,
@@ -23,6 +28,8 @@ from dialogue_studio.tts import (
     TTSLanguageInfo,
     TTSVoiceInfo,
 )
+from dialogue_studio.video_render import probe_rendered_mp4, probe_rendered_webm
+from dialogue_studio.voice_profiles import VoiceBinding, VoiceProfile
 
 
 def _button(app: AppTest, label: str, occurrence: int = 0):
@@ -33,9 +40,7 @@ def _keyed(elements, key: str):
     return next(element for element in elements if element.key == key)
 
 
-def _diagnostics(
-    *, tts_available: bool, qwen_available: bool = False
-) -> dict[str, object]:
+def _diagnostics(*, tts_available: bool, qwen_available: bool = False) -> dict[str, object]:
     return {
         "flatpak": tts_available,
         "installed": tts_available,
@@ -46,9 +51,7 @@ def _diagnostics(
             TTSModel("es_piper_mx_claude_high", "Profesor"),
             TTSModel("es_piper_es_sharvard_medium_1", "Estudiante"),
         ],
-        "active": (
-            TTSModel("es_piper_mx_claude_high", "Profesor") if tts_available else None
-        ),
+        "active": (TTSModel("es_piper_mx_claude_high", "Profesor") if tts_available else None),
         "error": None if tts_available else "Speech Note no está disponible",
         "speechnote_status": "available" if tts_available else "not_installed",
         "speechnote_version": "4.8.4" if tts_available else None,
@@ -98,8 +101,7 @@ def test_sidebar_shows_speechnote_availability_version_and_active_model(
     assert any("Speech Note Disponible" in item.value for item in app.markdown)
     assert any("versión 4.8.4" in item.value for item in app.markdown)
     assert any(
-        item.value
-        == "Speech Note · modelo activo · Profesor (es_piper_mx_claude_high)"
+        item.value == "Speech Note · modelo activo · Profesor (es_piper_mx_claude_high)"
         for item in app.caption
     )
 
@@ -198,7 +200,7 @@ def test_app_loads_sample_edits_adds_and_reorders_without_synthesis(
     assert len(app.session_state.project.utterances) == 4
 
     target = app.session_state.project.utterances[0]
-    _button(app, "Generar", 0).click().run()
+    _button(app, "Generar audio", 0).click().run()
     assert calls == [target.utterance_id]
     assert app.session_state.project.utterances[0].status == "ready"
 
@@ -229,7 +231,7 @@ def test_editing_remains_available_when_speechnote_is_unavailable(
     utterance.audio_relative_path = "audio/normalized/previous.wav"
     utterance.status = "ready"
     app.run()
-    assert _keyed(app.button, f"generate-{utterance.utterance_id}").label == "Regenerar"
+    assert _keyed(app.button, f"generate-{utterance.utterance_id}").label == "Regenerar audio"
     assert _keyed(app.button, f"generate-{utterance.utterance_id}").disabled
 
     _keyed(app.button, f"duplicate-{utterance.utterance_id}").click().run()
@@ -249,7 +251,7 @@ def test_human_recording_source_uses_file_import_and_disables_tts(
     monkeypatch.setattr(ui, "system_diagnostics", lambda: _diagnostics(tts_available=True))
     app = AppTest.from_file("app.py", default_timeout=30).run()
     utterance = app.session_state.project.utterances[0]
-    source_key = f"utterance-audio-source-{utterance.utterance_id}"
+    source_key = f"utterance-audio-source-{utterance.utterance_id}-speechnote"
 
     _keyed(app.selectbox, source_key).select("human_recording").run()
 
@@ -258,9 +260,68 @@ def test_human_recording_source_uses_file_import_and_disables_tts(
     assert _keyed(app.button, f"generate-{utterance.utterance_id}").disabled
     assert app.get("file_uploader")
     assert any(
-        "no activa el micrófono" in str(item.help).lower()
-        for item in app.get("file_uploader")
+        "no activa el micrófono" in str(item.help).lower() for item in app.get("file_uploader")
     )
+
+
+def test_audio_source_options_persist_without_changing_the_assigned_voice_profile(
+    monkeypatch, tmp_path: Path
+) -> None:
+    paths = AppPaths(tmp_path / "Música")
+    store = ProjectStore(paths)
+    monkeypatch.setattr(ui.AppPaths, "discover", classmethod(lambda cls: paths))
+    monkeypatch.setattr(
+        ui, "system_diagnostics", lambda: _diagnostics(tts_available=True, qwen_available=True)
+    )
+    project = DialogueProject.new("Prueba de orígenes")
+    speaker = project.speakers[0]
+    qwen = SpeakerTTSConfig(provider="qwen", voice_id="serena", language="spanish")
+    speaker.tts = qwen
+    profile = VoiceProfile.create(
+        "Perfil KittenTTS",
+        binding=VoiceBinding("kitten", DEFAULT_KITTEN_MODEL, "Elena", "es"),
+    )
+    project.voice_profiles.append(profile)
+    speaker.voice_profile_id = profile.profile_id
+    utterance = project.utterances[0]
+    utterance.text = "Hola, ¿qué tal?"
+    other = add_utterance(project, project.speakers[1].speaker_id, "Otra intervención")
+    directory = store.save(project)
+    source_key = f"utterance-audio-source-{utterance.utterance_id}"
+
+    app = AppTest.from_file("app.py", default_timeout=30).run()
+    _button(app, "Abrir seleccionado").click().run()
+    other_speaker = _keyed(app.selectbox, f"utterance-speaker-{other.utterance_id}")
+    other_speaker.select(speaker.speaker_id).run()
+    assert _keyed(app.selectbox, f"utterance-audio-source-{other.utterance_id}-kitten").value == (
+        "kitten"
+    )
+    source = _keyed(app.selectbox, f"{source_key}-speechnote")
+    assert source.options == ["Grabación humana", "Qwen3-TTS", "KittenTTS"]
+
+    source.select("kitten").run()
+    assert not app.exception
+    assert any("KittenTTS no está disponible." in item.value for item in app.warning)
+    assert _keyed(app.button, f"generate-{utterance.utterance_id}").disabled
+    saved = store.load(directory)
+    assert saved.utterances[0].audio_source_kind == "kitten"
+    kitten = effective_tts_config(saved, saved.utterances[0])
+    assert (kitten.provider, kitten.model_id, kitten.voice_id) == (
+        "kitten",
+        DEFAULT_KITTEN_MODEL,
+        "Elena",
+    )
+
+    _keyed(app.selectbox, f"{source_key}-kitten").select("qwen").run()
+    assert not app.exception
+    assert not _keyed(app.button, f"generate-{utterance.utterance_id}").disabled
+    saved = store.load(directory)
+    assert saved.utterances[0].audio_source_kind == "qwen"
+    assert saved.utterances[1].audio_source_kind == "kitten"
+    assert effective_tts_config(saved, saved.utterances[0]) == qwen
+    assert saved.speakers[0].tts_config == qwen
+    assert saved.speakers[0].voice_profile_id == profile.profile_id
+    assert saved.voice_profiles == [profile]
 
 
 @pytest.mark.skipif(not has_ffmpeg(), reason="FFmpeg no disponible")
@@ -286,22 +347,34 @@ def test_human_recording_downloads_distinguish_original_normalized_and_mp3(
     app.session_state.reset_project_widgets = True
     app.run()
 
-    assert _keyed(
-        app.download_button,
-        f"human-original-{utterance.utterance_id}",
-    ).label == "Descargar original humano"
-    assert _keyed(
-        app.download_button,
-        f"human-normalized-{utterance.utterance_id}",
-    ).label == "Descargar WAV normalizado"
-    assert _keyed(
-        app.download_button,
-        f"intervention-export-wav-{utterance.utterance_id}",
-    ).label == "WAV normalizado"
-    assert _keyed(
-        app.button,
-        f"intervention-create-mp3-{utterance.utterance_id}",
-    ).label == "Crear MP3 derivado"
+    assert (
+        _keyed(
+            app.download_button,
+            f"human-original-{utterance.utterance_id}",
+        ).label
+        == "Descargar original humano"
+    )
+    assert (
+        _keyed(
+            app.download_button,
+            f"human-normalized-{utterance.utterance_id}",
+        ).label
+        == "Descargar WAV normalizado"
+    )
+    assert (
+        _keyed(
+            app.download_button,
+            f"intervention-export-wav-{utterance.utterance_id}",
+        ).label
+        == "WAV normalizado"
+    )
+    assert (
+        _keyed(
+            app.button,
+            f"intervention-create-mp3-{utterance.utterance_id}",
+        ).label
+        == "Crear MP3 derivado"
+    )
 
 
 def test_speechnote_refresh_preserves_last_seen_unassigned_voices_when_closed(
@@ -403,9 +476,7 @@ def test_individual_export_controls_require_ready_audio_and_keep_uuid_keys(
     _button(app, "＋ Añadir intervención").click().run()
     duplicate = app.session_state.project.utterances[1]
     assert duplicate.utterance_id != utterance.utterance_id
-    assert _keyed(
-        app.download_button, f"intervention-export-wav-{duplicate.utterance_id}"
-    ).disabled
+    assert _keyed(app.download_button, f"intervention-export-wav-{duplicate.utterance_id}").disabled
     _keyed(app.button, f"up-{duplicate.utterance_id}").click().run()
     assert not _keyed(app.download_button, wav_key).disabled
 
@@ -507,7 +578,7 @@ def test_ready_audio_plays_then_text_edit_marks_it_stale(
     assert _button(app, "Construir diálogo").disabled
     assert _keyed(app.download_button, "export-srt-subtitles").disabled
     regenerate = _keyed(app.button, f"generate-{utterance.utterance_id}")
-    assert regenerate.label == "Regenerar"
+    assert regenerate.label == "Regenerar audio"
     assert not regenerate.disabled
 
 
@@ -528,7 +599,7 @@ def test_error_and_stale_are_regenerable_without_showing_a_live_lock(
     utterance.error_message = "Fallo anterior"
     app.run()
     regenerate = _keyed(app.button, f"generate-{utterance.utterance_id}")
-    assert regenerate.label == "Regenerar"
+    assert regenerate.label == "Regenerar audio"
     assert not regenerate.disabled
     assert not any("síntesis en curso" in item.value.lower() for item in app.error)
 
@@ -777,8 +848,95 @@ def test_session_state_contains_paths_not_audio_bytes(monkeypatch, tmp_path: Pat
     app = AppTest.from_file("app.py", default_timeout=30).run()
     assert not app.exception
     assert not any(isinstance(value, bytes) for value in app.session_state.filtered_state.values())
-    generate_buttons = [button for button in app.button if button.label == "Generar"]
+    generate_buttons = [button for button in app.button if button.label == "Generar audio"]
     assert generate_buttons and all(button.disabled for button in generate_buttons)
+
+
+def test_hot_reload_refreshes_models_without_losing_unsaved_text(monkeypatch, tmp_path: Path):
+    paths = AppPaths(tmp_path / "Música")
+    monkeypatch.setattr(ui.AppPaths, "discover", classmethod(lambda cls: paths))
+    monkeypatch.setattr(ui, "system_diagnostics", lambda: _diagnostics(tts_available=False))
+    app = AppTest.from_file("app.py", default_timeout=30).run()
+    legacy = DialogueProject.new("En edición")
+    legacy.utterances[0].text = "Texto todavía sin guardar"
+    snapshot = legacy.to_dict()
+    snapshot.pop("video_settings")
+    app.session_state.project = SimpleNamespace(to_dict=lambda: snapshot)
+    app.run()
+    assert not app.exception
+    assert app.session_state.project.utterances[0].text == "Texto todavía sin guardar"
+    assert app.session_state.project.utterances[0].video is None
+    assert list(paths.projects.iterdir()) == []
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="FFmpeg no disponible")
+def test_streamlit_exports_individual_and_dialogue_from_wav_only(
+    monkeypatch,
+    tmp_path: Path,
+    make_wav,
+) -> None:
+    paths = AppPaths(tmp_path / "Música")
+    monkeypatch.setattr(ui.AppPaths, "discover", classmethod(lambda cls: paths))
+    monkeypatch.setattr(ui, "system_diagnostics", lambda: _diagnostics(tts_available=False))
+    project = DialogueProject.new("Ensayo de video desde WAV")
+    project.video_settings.width, project.video_settings.height = (640, 360)
+    store = ProjectStore(paths)
+    directory = store.save(project)
+    utterance_id = project.utterances[0].utterance_id
+    wav = make_wav(tmp_path / "ensayo.wav", duration=0.4)
+    import_human_recording(project, directory, utterance_id, wav, wav.name)
+    store.save(project, directory)
+
+    app = AppTest.from_file("app.py", default_timeout=30).run()
+    _button(app, "Abrir seleccionado").click().run()
+    background = app.selectbox(key="video-background-type")
+    assert background.options == ["Color sólido", "Video personalizado", "Transparente"]
+    background.select("transparent").run()
+    _button(app, "Previsualizar transparencia").click().run()
+    assert any("conic-gradient" in item.value for item in app.markdown)
+    assert not _button(app, "Generar video de esta intervención").disabled
+    _button(app, "Generar video de esta intervención").click().run()
+    assert _button(app, "Generar video del diálogo").disabled
+    _button(app, "Previsualizar onda del WAV").click().run()
+    assert not app.exception and app.get("video")
+    assert not list((directory / "exports").glob("*.mp4"))
+
+    _button(app, "Generar MP4").click().run()
+    assert not app.exception and not app.error
+    assert any(item.proto.label == "Descargar MP4" for item in app.get("download_button"))
+    _button(app, "Generar WebM transparente").click().run()
+    assert not app.exception and not app.error
+    _button(app, "Construir diálogo").click().run()
+    _button(app, "Generar video del diálogo").click().run()
+    _button(app, "Generar WebM transparente del diálogo").click().run()
+    assert not app.exception and not app.error
+    assert any(item.proto.label == "Descargar MP4" for item in app.get("download_button"))
+    assert sum(
+        item.proto.label == "Descargar WebM transparente para OBS"
+        for item in app.get("download_button")
+    ) == 2
+    outputs = sorted((directory / "exports").glob("*.mp4"))
+    assert len(outputs) == 2
+    assert not (directory / "video" / "assets").exists()
+    for video in outputs:
+        streams = probe_rendered_mp4(video)["streams"]
+        assert [stream["codec_name"] for stream in streams] == ["h264", "aac"]
+    overlays = sorted((directory / "exports").glob("*.webm"))
+    assert len(overlays) == 2
+    for video in overlays:
+        streams = probe_rendered_webm(video)["streams"]
+        assert [stream["codec_name"] for stream in streams] == ["vp9", "opus"]
+    reopened = store.load(directory)
+    artifact = reopened.utterances[0].video
+    assert artifact is not None and artifact.source_audio_version == reopened.utterances[0].sha256
+    overlay = reopened.utterances[0].video_webm
+    assert overlay is not None and overlay.source_audio_version == artifact.source_audio_version
+    second_take = make_wav(tmp_path / "segunda-toma.wav", duration=0.5)
+    import_human_recording(reopened, directory, utterance_id, second_take, second_take.name)
+    store.save(reopened, directory)
+    _button(app, "Abrir seleccionado").click().run()
+    assert any("Video desactualizado. El WAV vigente" in item.value for item in app.warning)
+    assert (directory / artifact.relative_path).is_file()
 
 
 def test_rendering_does_not_generate_or_modify_files(monkeypatch, tmp_path: Path) -> None:
@@ -963,12 +1121,8 @@ def test_registered_future_provider_controls_are_driven_by_capabilities(
 
     speaker = app.session_state.project.speakers[0]
     assert speaker.tts_config.provider == "future_local"
-    assert _keyed(app.selectbox, f"speaker-voice-{speaker.speaker_id}").options == [
-        "Atlas"
-    ]
-    assert _keyed(app.selectbox, f"speaker-language-{speaker.speaker_id}").value == (
-        "spanish"
-    )
+    assert _keyed(app.selectbox, f"speaker-voice-{speaker.speaker_id}").options == ["Atlas"]
+    assert _keyed(app.selectbox, f"speaker-language-{speaker.speaker_id}").value == ("spanish")
     assert _keyed(app.text_input, f"speaker-instruction-{speaker.speaker_id}")
     assert not any(
         str(item.key).startswith(f"speaker-future_local-{speaker.speaker_id}-")
@@ -988,9 +1142,7 @@ def test_voice_profiles_can_be_created_assigned_inspected_duplicated_and_deleted
         lambda: _diagnostics(tts_available=True),
     )
     app = AppTest.from_file("app.py", default_timeout=30).run()
-    _keyed(app.text_input, "new-voice-profile-name").set_value(
-        "Profesor académico"
-    ).run()
+    _keyed(app.text_input, "new-voice-profile-name").set_value("Profesor académico").run()
     _keyed(app.button, "new-voice-profile-create").click().run()
 
     assert not app.exception
@@ -1000,17 +1152,11 @@ def test_voice_profiles_can_be_created_assigned_inspected_duplicated_and_deleted
     assert profile.binding.model_id == "es_piper_mx_claude_high"
 
     speaker = app.session_state.project.speakers[0]
-    _keyed(app.selectbox, f"speaker-profile-{speaker.speaker_id}").select(
-        profile.profile_id
-    ).run()
+    _keyed(app.selectbox, f"speaker-profile-{speaker.speaker_id}").select(profile.profile_id).run()
     assert app.session_state.project.speakers[0].voice_profile_id == profile.profile_id
     assert any("Origen: binding explícito" in item.value for item in app.caption)
-    assert _keyed(
-        app.selectbox, f"speaker-provider-{speaker.speaker_id}"
-    ).disabled
-    assert _keyed(
-        app.button, f"voice-profile-delete-{profile.profile_id}"
-    ).disabled
+    assert _keyed(app.selectbox, f"speaker-provider-{speaker.speaker_id}").disabled
+    assert _keyed(app.button, f"voice-profile-delete-{profile.profile_id}").disabled
 
     _keyed(app.text_input, f"voice-profile-{profile.profile_id}-name").set_value(
         "Profesor académico cálido"
@@ -1022,9 +1168,7 @@ def test_voice_profiles_can_be_created_assigned_inspected_duplicated_and_deleted
 
     _keyed(app.button, f"voice-profile-duplicate-{profile.profile_id}").click().run()
     assert len(app.session_state.project.voice_profiles) == 2
-    assert len(
-        {item.profile_id for item in app.session_state.project.voice_profiles}
-    ) == 2
+    assert len({item.profile_id for item in app.session_state.project.voice_profiles}) == 2
 
     _keyed(app.selectbox, f"speaker-profile-{speaker.speaker_id}").select_index(0).run()
     assert app.session_state.project.speakers[0].voice_profile_id is None
@@ -1055,12 +1199,7 @@ def test_dialogue_script_preview_maps_characters_and_imports_without_synthesis(
     app = AppTest.from_file("app.py", default_timeout=30).run()
     project = app.session_state.project
     before = project.to_dict()
-    source = (
-        "# Clase breve\n\n"
-        "PROFESOR:\nUno.\n\n"
-        "CARLOS:\nDos.\n\n"
-        "PROFESOR:\nTres."
-    )
+    source = "# Clase breve\n\nPROFESOR:\nUno.\n\nCARLOS:\nDos.\n\nPROFESOR:\nTres."
 
     _keyed(app.text_area, "dialogue-script-input").set_value(source).run()
     assert app.session_state.project.to_dict() == before
@@ -1070,17 +1209,13 @@ def test_dialogue_script_preview_maps_characters_and_imports_without_synthesis(
     assert app.session_state.project.to_dict() == before
     assert synthesis_calls == []
     assert any(metric.label == "Personajes" and metric.value == "2" for metric in app.metric)
-    assert any(
-        metric.label == "Intervenciones" and metric.value == "3" for metric in app.metric
-    )
+    assert any(metric.label == "Intervenciones" and metric.value == "3" for metric in app.metric)
     professor = project.speakers[0]
     assert _keyed(app.selectbox, "dialogue-script-map-0").value == professor.speaker_id
     assert _keyed(app.selectbox, "dialogue-script-map-1").value is None
     assert _keyed(app.button, "dialogue-script-confirm").disabled
 
-    _keyed(app.selectbox, "dialogue-script-map-1").select(
-        ui.SCRIPT_CREATE_SPEAKER
-    ).run()
+    _keyed(app.selectbox, "dialogue-script-map-1").select(ui.SCRIPT_CREATE_SPEAKER).run()
     _keyed(app.text_input, "dialogue-script-new-name-1").set_value("Carlos").run()
     assert not _keyed(app.button, "dialogue-script-confirm").disabled
     _keyed(app.button, "dialogue-script-confirm").click().run()
@@ -1121,20 +1256,14 @@ def test_qwen_sampling_and_utterance_override_persist_and_mark_stale(
     utterance.status = "ready"
     utterance.audio_relative_path = f"audio/normalized/{utterance.utterance_id}.wav"
     _keyed(app.selectbox, f"speaker-voice-{speaker.speaker_id}").select("serena").run()
-    _keyed(app.number_input, f"speaker-qwen-{speaker.speaker_id}-temperature").set_value(
-        0.7
-    ).run()
+    _keyed(app.number_input, f"speaker-qwen-{speaker.speaker_id}-temperature").set_value(0.7).run()
     assert speaker.tts_config.voice_id == "serena"
     assert speaker.tts_config.generation_options["temperature"] == 0.7
     assert utterance.status == "stale"
 
-    override_toggle = _keyed(
-        app.checkbox, f"utterance-override-enabled-{utterance.utterance_id}"
-    )
+    override_toggle = _keyed(app.checkbox, f"utterance-override-enabled-{utterance.utterance_id}")
     override_toggle.check().run()
-    _keyed(app.selectbox, f"utterance-qwen-voice-{utterance.utterance_id}").select(
-        "vivian"
-    ).run()
+    _keyed(app.selectbox, f"utterance-qwen-voice-{utterance.utterance_id}").select("vivian").run()
     assert utterance.tts_override is not None
     assert utterance.tts_override.provider is None
     assert utterance.tts_override.voice_id == "vivian"
@@ -1172,9 +1301,7 @@ def test_qwen_gallery_preview_assigns_voice_without_changing_utterance_audio(
     assert utterance.audio_relative_path is None
 
 
-def test_qwen_only_project_can_generate_without_speechnote(
-    monkeypatch, tmp_path: Path
-) -> None:
+def test_qwen_only_project_can_generate_without_speechnote(monkeypatch, tmp_path: Path) -> None:
     from dialogue_studio.models import SpeakerTTSConfig, effective_tts_config
     from dialogue_studio.service import update_speaker_tts
 
@@ -1240,8 +1367,7 @@ def test_blocked_qwen_keeps_speechnote_editing_and_generation_available(
     _keyed(app.selectbox, f"speaker-provider-{speaker.speaker_id}").select("qwen").run()
     assert _keyed(app.button, f"generate-{utterance.utterance_id}").disabled
     assert any(
-        "Generación bloqueada para proteger la sesión gráfica" in item.value
-        for item in app.error
+        "Generación bloqueada para proteger la sesión gráfica" in item.value for item in app.error
     )
 
 

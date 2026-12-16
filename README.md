@@ -1,22 +1,63 @@
 # SpeechNote Dialogue Studio
 
-Estudio local en Streamlit para escribir diálogos con varios hablantes, elegir Speech Note o
-Qwen3-TTS por personaje o intervención, importar grabaciones humanas hechas fuera de la
-aplicación y ensamblar un WAV maestro. El texto y el audio permanecen en el equipo. Speech Note se
-controla por la CLI de su Flatpak y Qwen se ejecuta en un servicio local aislado que sólo escucha
-en `127.0.0.1`.
+Estudio local en Streamlit para escribir diálogos con varios hablantes, elegir Speech Note,
+Qwen3-TTS o KittenTTS por personaje o intervención, importar grabaciones humanas hechas fuera de la
+aplicación, ensamblar un WAV maestro y producir un MP4 local con visualizaciones de amplitud por
+hablante. El texto y el audio permanecen en el equipo. Speech Note se
+controla por la CLI de su Flatpak. Qwen y KittenTTS usan servicios locales aislados que sólo
+escuchan en `127.0.0.1`.
+
+## Inicio habitual
+
+```bash
+make run
+```
+
+Este comando comprueba el servicio local KittenTTS en CPU, lo inicia si hace falta y espera
+a que el modelo nano esté listo. Luego inicia Dialogue Studio en <http://127.0.0.1:8510/>.
+`Ctrl+C` cierra Streamlit. KittenTTS queda cargado para el siguiente arranque.
+
+| Comando | Uso |
+| --- | --- |
+| `make kitten-status` | Consultar estado, modelo y PID gestionado. |
+| `make kitten-stop` | Detener el servicio de Dialogue Studio. |
+| `make kitten-runtime` | Verificar el Python aislado, ONNX y la caché española. |
+| `make qwen-start` | Iniciar Qwen explícitamente cuando se necesite. |
+| `make doctor` | Comprobar entornos, motores y FFmpeg. |
+
+`make run` requiere el runtime y los pesos locales preparados. Si falta alguno, consulta la
+[preparación de KittenTTS](docs/KITTENTTS.md). La instalación del runtime es un paso explícito
+con `make kitten-install`. Los PID, locks y logs están en el `runtime/` del área de trabajo en Música.
+
+### Inicio con los tres motores
+
+```bash
+make run-all
+make status-all
+make stop-all
+```
+
+`run-all` comprueba el catálogo de Speech Note con la misma consulta Flatpak que usa la GUI,
+espera KittenTTS y arranca Qwen con su comprobación habitual de GPU. Abre Streamlit cuando los
+tres pasos se completan. `status-all` indica el número de modelos detectados y el estado de los
+servicios. `stop-all` detiene Streamlit, KittenTTS y Qwen que pertenecen a esta carpeta de
+trabajo. Speech Note conserva su ciclo de vida como aplicación de escritorio.
 
 ## Requisitos
 
 - Python 3.10 o posterior.
-- Speech Note instalado como Flatpak y abierto durante la síntesis.
-- En Speech Note: **Ajustes → Permitir aplicaciones externas para invocar acciones**.
-- Al menos una voz TTS descargada en Speech Note.
+- Para usar Speech Note, instala el Flatpak, habilita **Permitir aplicaciones externas para
+  invocar acciones** y ábrelo con una voz local ya instalada.
 - Para Qwen: un entorno externo a este repositorio con `qwen-tts`, CUDA y una GPU compatible con
   BF16. De forma predeterminada se descubre `../qwen/.venv-qwen/bin/python` desde la ubicación de
   este repositorio. La aplicación principal no importa Torch ni `qwen_tts`.
+- Para KittenTTS: un entorno CPU separado con `kittenml==0.9.8`, ONNX Runtime y el modelo nano
+  preparado mediante una acción explícita. La aplicación principal no importa `kittenml`.
+  Consulta [docs/KITTENTTS.md](docs/KITTENTTS.md) para instalación, interfaz y pruebas reales.
 - `ffmpeg` y `ffprobe`; el WAV funciona sin la exportación MP3, pero la normalización necesita
   ambas herramientas si una voz produce un formato distinto del maestro.
+- Pillow para dibujar puntos separados, barras y onda continua a partir de amplitudes del WAV.
+  Streamlit ya lo instala; queda declarado directamente porque el generador de video lo usa.
 
 Las voces iniciales son:
 
@@ -39,7 +80,7 @@ Abre <http://127.0.0.1:8510>. Los atajos disponibles son:
 
 ```bash
 make install   # crea .venv e instala app + herramientas de desarrollo
-make run       # Streamlit en 127.0.0.1:8510
+make run       # KittenTTS CPU y Streamlit en 127.0.0.1:8510
 make test      # pruebas sin invocar Speech Note real
 make lint      # Ruff
 make doctor    # diagnóstico de Flatpak, Speech Note, voces, FFmpeg y Música
@@ -63,25 +104,28 @@ modelo al validar el runtime.
 
 ## Flujo de trabajo
 
-1. Abre Speech Note y habilita la invocación externa, inicia Qwen desde la UI o prepara una
-   grabación humana existente para importarla.
+1. Elige KittenTTS en la interfaz, abre Speech Note con invocación externa, arranca Qwen
+   explícitamente o prepara un WAV existente para importarlo.
 2. Carga el proyecto de ejemplo o crea un proyecto nuevo.
 3. Usa **Pronunciación** para previsualizar ecuaciones, crear reglas globales o del proyecto y
    confirmar términos técnicos. El texto escrito nunca se reemplaza por la lectura derivada.
 4. Crea perfiles de voz reutilizables, asigna uno a cada hablante o conserva **Ninguno ·
    configuración directa**. Cada perfil describe intención sonora y muestra el binding concreto
-   que resolverá. Después elige el origen del audio por intervención: Speech Note, Qwen o
-   **Grabación humana**. Las
-   fuentes TTS admiten overrides de voz y pronunciación; la grabación conserva el texto sólo como
-   guion o transcripción de referencia.
+   que resolverá. En **Origen del audio** puedes elegir **Grabación humana**, **Qwen3-TTS** o
+   **KittenTTS** para cada intervención. El motor elegido se guarda en la tarjeta y usa la
+   configuración correspondiente del hablante cuando está disponible. Las intervenciones guardadas
+   con Speech Note conservan ese origen hasta que elijas otro. Si KittenTTS está detenido, ejecuta
+   `make run` y actualiza los proveedores. La grabación humana conserva el texto como guion o
+   transcripción de referencia.
    Usa **Insertar al inicio** o **Insertar después** para crear intervenciones en cualquier posición;
    **Añadir intervención** conserva el flujo de agregar al final.
-5. Pulsa **Generar** en una tarjeta o **Generar pendientes**. Speech Note y Qwen reciben el mismo
+5. Pulsa **Generar audio** en una tarjeta o **Generar pendientes**. Los motores reciben el mismo
    texto hablado efectivo. Editar el texto, el perfil, una regla aplicable, el hablante o su
    voz marca el audio como desactualizado, pero conserva la toma anterior. Una petición idéntica
-   reutiliza primero su toma vigente y después el caché local; **Forzar regeneración** omite esa
+   reutiliza primero su toma vigente y después el caché local. **Regenerar audio** omite esa
    lectura cuando se necesita otra realización.
-6. En cada tarjeta lista, **Crear WAV** descarga sólo esa intervención. **Crear MP3** prepara la
+6. En cada tarjeta lista, abre **Escuchar** para revisar la toma. **Aprobar WAV** registra la toma
+   revisada. **Descargar WAV** descarga esa intervención. **Crear MP3** prepara la
    conversión individual con FFmpeg y muestra su descarga sin volver a sintetizar.
 7. Cuando todas estén listas, pulsa **Construir diálogo**. El master usa PCM de 16 bits,
    48 kHz, mono, y la pausa configurada entre intervenciones.
@@ -89,6 +133,10 @@ modelo al validar el runtime.
    proyecto ZIP portable. Cada cue SRT conserva número de intervención, hablante y texto escrito;
    sus tiempos usan los frames del audio final seleccionado y las mismas pausas del WAV maestro.
 9. Guarda para reabrir el proyecto desde la barra lateral.
+10. Para crear video, abre **Generar video de esta intervención** después de revisar su WAV.
+    Elige un estilo, previsualiza la señal y pulsa **Generar MP4**. El fondo sólido basta.
+    Para el diálogo completo, **Generar video del diálogo** reutiliza el WAV maestro construido
+    en el paso 7. Consulta el [tutorial audiovisual y la comparativa de Sofia](docs/VIDEO_DIALOGUE.md).
 
 No cierres Speech Note mientras una voz Piper está trabajando. Las síntesis se ejecutan de forma
 secuencial; nunca se lanzan dos a la vez, incluso al comparar varias voces Qwen.
@@ -97,14 +145,21 @@ secuencial; nunca se lanzan dos a la vez, incluso al comparar varias voces Qwen.
 
 La UI y el servicio de generación consumen `TTSProvider` mediante un registro explícito. El
 contrato común publica estado estructurado, capacidades, catálogos, `SynthesisRequest` y
-`SynthesisResult`. `SpeechNoteProvider` envuelve la integración Flatpak validada y `QwenProvider`
-envuelve el cliente/servicio aislado existente; ninguno reimplementa sus backends.
+`SynthesisResult`. `SpeechNoteProvider` envuelve la integración Flatpak validada,
+`QwenProvider` conserva el cliente/servicio GPU y `KittenProvider` usa un servicio ONNX CPU
+local que mantiene cargado el modelo. El proyecto guarda proveedor, modelo, voz y velocidad en la
+configuración de cada hablante o intervención.
 
 Los controles generales aparecen según capacidades reales —modelo, voz, idioma, instrucción o
 sampling— y no por una rama fija de nombre de proveedor. No existe fallback silencioso: si el
 motor seleccionado falla, esa intervención falla y conserva su selección. Consulta el diseño, la
 matriz de capacidades y la guía para añadir motores en
 [docs/TTS_PROVIDERS.md](docs/TTS_PROVIDERS.md).
+
+La prueba gráfica de KittenTTS en `127.0.0.1:8510` produjo un WAV real, previsualización,
+reproductor, maestro y SRT en un proyecto nuevo. El modelo nano genera 24 kHz mono y Dialogue
+Studio normaliza a 48 kHz para la mezcla. Ambos motores se probaron con las mismas tres frases
+en proyectos separados; consulta resultados y capturas en [docs/KITTENTTS.md](docs/KITTENTTS.md).
 
 Cada toma TTS guarda provenance estructurada y una identidad SHA-256 del request efectivo —incluido
 el texto resultante de pronunciación—. Las tarjetas derivan `DRAFT`, `DIRTY`, `READY`, `ERROR`,

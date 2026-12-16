@@ -5,10 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "speechnote-dialogue-studio"
 version = "0.1.0"
-description = "A local multi-speaker dialogue studio for Speech Note"
+description = "A local multi-speaker dialogue studio for Speech Note, Qwen and KittenTTS"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["streamlit==1.59.2"]
+# TTS runtimes are isolated; KittenTTS CPU pins are in requirements-kitten-onnx.txt.
+dependencies = ["streamlit==1.59.2", "Pillow>=10,<13"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<9", "ruff>=0.12,<1"]

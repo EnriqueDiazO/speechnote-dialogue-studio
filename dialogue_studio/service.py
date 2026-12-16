@@ -17,6 +17,7 @@ from .audio import (
     AudioInfo,
     concatenate_waves,
     normalize_audio,
+    pause_sample_count,
     probe_audio,
     probe_wave,
     sha256_file,
@@ -34,6 +35,7 @@ from .models import (
     SynthesisProvenance,
     Utterance,
     UtteranceTTSOverride,
+    effective_speaker_tts_config,
     effective_tts_config,
     utc_now,
 )
@@ -178,12 +180,11 @@ def _legacy_voice_binding(
     selection_id = config.voice_id.strip() or None
     return VoiceBinding(
         provider_id=config.provider,
-        model_id=selection_id if capabilities.model_selection else None,
+        model_id=(config.model_id or selection_id) if capabilities.model_selection else None,
         voice_id=selection_id if capabilities.voice_selection else None,
         language=config.language if capabilities.language_selection else None,
-        instruction_text=(
-            config.instruction_text if capabilities.instruct_control else None
-        ),
+        speed=config.speed if capabilities.speed_control else None,
+        instruction_text=(config.instruction_text if capabilities.instruct_control else None),
         sampling=_sampling_options(config.generation_options),
     )
 
@@ -196,20 +197,29 @@ def _apply_tts_override_to_binding(
     if override is None:
         return binding
     provider_id = override.provider or binding.provider_id
-    selection = override.voice_id or binding.model_id or binding.voice_id
+    selection = override.model_id or binding.model_id or override.voice_id or binding.voice_id
     capabilities = registry.get(provider_id).get_capabilities(selection)
     sampling_values = binding.sampling.to_dict() if binding.sampling is not None else {}
     sampling_values.update(override.generation_options)
     return VoiceBinding(
         provider_id=provider_id,
-        model_id=selection if capabilities.model_selection else None,
-        voice_id=selection if capabilities.voice_selection else None,
+        model_id=(
+            override.model_id
+            or (override.voice_id if not capabilities.voice_selection else None)
+            or binding.model_id
+            or selection
+        )
+        if capabilities.model_selection
+        else None,
+        voice_id=(override.voice_id or binding.voice_id or selection)
+        if capabilities.voice_selection
+        else None,
         language=(
-            override.language or binding.language
-            if capabilities.language_selection
-            else None
+            override.language or binding.language if capabilities.language_selection else None
         ),
-        speed=binding.speed,
+        speed=(override.speed if override.speed is not None else binding.speed)
+        if capabilities.speed_control
+        else None,
         pitch=binding.pitch,
         emotion=binding.emotion,
         instruction_text=(
@@ -259,11 +269,17 @@ def resolve_effective_voice_binding(
             ),
         )
         if not resolution.ok or resolution.binding is None:
-            raise VoiceResolutionError(
-                resolution.message or "No se pudo resolver el perfil de voz"
-            )
+            raise VoiceResolutionError(resolution.message or "No se pudo resolver el perfil de voz")
         binding = resolution.binding
-    binding = _apply_tts_override_to_binding(binding, utterance.tts_override, registry)
+    override = utterance.tts_override
+    if override is not None and override.provider and override.provider != binding.provider_id:
+        config = effective_speaker_tts_config(project, speaker, provider_id=override.provider)
+        provider = registry.get(config.provider)
+        capabilities = capabilities_override or provider.get_capabilities(
+            config.model_id or config.voice_id or None
+        )
+        binding = _legacy_voice_binding(config, capabilities)
+    binding = _apply_tts_override_to_binding(binding, override, registry)
     validation = validate_voice_binding(binding, registry, validate_catalogs=False)
     if not validation.ok:
         raise VoiceResolutionError("; ".join(validation.errors))
@@ -286,6 +302,31 @@ class ResolvedDialogueAudio:
     path: Path
     frame_count: int
     sample_rate: int
+
+
+@dataclass(frozen=True)
+class TimedDialogueAudio:
+    segment: ResolvedDialogueAudio
+    start_sample: int
+    end_sample: int
+
+
+def time_dialogue_audio(
+    segments: tuple[ResolvedDialogueAudio, ...],
+    pause_ms: int,
+) -> tuple[TimedDialogueAudio, ...]:
+    """Place the selected segments on the same sample clock as the master WAV."""
+    rates = {segment.sample_rate for segment in segments}
+    if len(rates) != 1:
+        raise ValueError("Todos los segmentos del diálogo deben usar la misma frecuencia")
+    pause = pause_sample_count(rates.pop(), pause_ms)
+    cursor = 0
+    timeline: list[TimedDialogueAudio] = []
+    for segment in segments:
+        end = cursor + segment.frame_count
+        timeline.append(TimedDialogueAudio(segment, cursor, end))
+        cursor = end + pause
+    return tuple(timeline)
 
 
 class DialogueAudioUnavailableError(ValueError):
@@ -319,6 +360,8 @@ def update_utterance(
     if speaker_id is not None and speaker_id != utterance.speaker_id:
         project.speaker(speaker_id)
         utterance.speaker_id = speaker_id
+        if utterance.audio_source_kind != "human_recording":
+            utterance.audio_source_kind = effective_tts_config(project, utterance).provider
         changed = True
     if changed:
         utterance.mark_stale()
@@ -358,7 +401,7 @@ def update_speaker_tts(
         return
     speaker.tts = deepcopy(config)
     # Keep legacy fields useful to older readers without treating them as provider state.
-    speaker.model_id = config.voice_id
+    speaker.model_id = config.model_id or config.voice_id
     speaker.model_label = config.voice_label
     for utterance in project.utterances:
         if utterance.speaker_id == speaker_id and speaker.voice_profile_id is None:
@@ -423,7 +466,7 @@ def update_voice_profile(
             if utterance.speaker_id in assigned_speakers:
                 utterance.mark_stale()
                 if provider_id and utterance.audio_source_kind != "human_recording":
-                    utterance.audio_source_kind = provider_id
+                    utterance.audio_source_kind = effective_tts_config(project, utterance).provider
     project.touch()
 
 
@@ -476,7 +519,7 @@ def _speaker_binding_signature(
         config = speaker.tts_config
         return (
             config.provider,
-            config.voice_id,
+            (config.model_id, config.voice_id),
             config.language,
             tuple(sorted(config.generation_options.items())),
             config.instruction_text,
@@ -489,7 +532,7 @@ def _speaker_binding_signature(
         return ("unresolved", speaker.voice_profile_id)
     return (
         binding.provider_id,
-        binding.model_id or binding.voice_id or "",
+        (binding.model_id, binding.voice_id),
         binding.language or "auto",
         tuple(sorted(binding.sampling.to_dict().items())) if binding.sampling else (),
         binding.instruction_text,
@@ -513,17 +556,16 @@ def assign_speaker_voice_profile(
     speaker.voice_profile_id = profile_id
     after = _speaker_binding_signature(project, speaker)
     if before != after:
-        binding = (
-            project.voice_profile(profile_id).binding
-            if profile_id is not None
-            else None
-        )
+        binding = project.voice_profile(profile_id).binding if profile_id is not None else None
         provider_id = binding.provider_id if binding is not None else speaker.tts_config.provider
         for utterance in project.utterances:
             if utterance.speaker_id == speaker_id:
                 utterance.mark_stale()
                 if utterance.audio_source_kind != "human_recording":
-                    utterance.audio_source_kind = provider_id
+                    override = utterance.tts_override
+                    utterance.audio_source_kind = (
+                        override.provider if override and override.provider else provider_id
+                    )
     project.touch()
 
 
@@ -571,14 +613,10 @@ def persist_pronunciation_result(
 ) -> None:
     utterance.spoken_text = result.spoken_text
     utterance.written_text_hash = result.source_hash
-    utterance.spoken_text_hash = hashlib.sha256(
-        result.spoken_text.encode("utf-8")
-    ).hexdigest()
+    utterance.spoken_text_hash = hashlib.sha256(result.spoken_text.encode("utf-8")).hexdigest()
     utterance.pronunciation_rules_hash = result.rules_hash
     utterance.pronunciation_engine_version = result.engine_version
-    utterance.applied_pronunciation_rule_ids = [
-        item.rule_id for item in result.applied_rules
-    ]
+    utterance.applied_pronunciation_rule_ids = [item.rule_id for item in result.applied_rules]
     utterance.pronunciation_warnings = [asdict(item) for item in result.warnings]
 
 
@@ -719,6 +757,10 @@ def audio_input_fingerprint(
         "instruction_text": config.instruction_text,
         "generation_options": config.generation_options,
     }
+    if config.model_id is not None:
+        payload["model_id"] = config.model_id
+    if config.speed is not None:
+        payload["speed"] = config.speed
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -844,9 +886,7 @@ def append_dialogue_script(
         assignment = assignments[character]
         if assignment.create_new:
             if assignment.speaker_id is not None:
-                raise ValueError(
-                    f"{character} no puede crear y seleccionar un speaker a la vez"
-                )
+                raise ValueError(f"{character} no puede crear y seleccionar un speaker a la vez")
             name = (assignment.new_speaker_name or "").strip()
             if not name:
                 raise ValueError(f"El nuevo speaker de {character} necesita un nombre")
@@ -910,6 +950,9 @@ def duplicate_utterance(project: DialogueProject, utterance_id: str) -> Utteranc
     duplicate.audio_fingerprint = None
     duplicate.synthesis_provenance = None
     duplicate.last_synthesis_attempt = None
+    duplicate.approved_audio_sha256 = None
+    duplicate.video = None
+    duplicate.video_webm = None
     duplicate.human_recording = None
     duplicate.audio_source_kind = effective_tts_config(project, source).provider
     duplicate.spoken_text = None
@@ -1199,9 +1242,7 @@ def _provenance(plan: EffectiveSynthesisPlan, entry: CacheEntry) -> SynthesisPro
     options = plan.identity.payload["provider_options"]
     assert isinstance(options, dict)
     effective_model = getattr(plan.provider, "get_effective_model_id", None)
-    model_id = (
-        effective_model(request) if effective_model is not None else request.model_id
-    )
+    model_id = effective_model(request) if effective_model is not None else request.model_id
     return SynthesisProvenance(
         source_kind="synthesized",
         provider_id=plan.provider.provider_id,
@@ -1248,12 +1289,8 @@ def _commit_synthesis_success(
         "success", attempted_at, plan.identity.key, cache_status
     )
     applied_ids = {item.rule_id for item in plan.pronunciation.applied_rules}
-    project.pronunciation_rules = list(
-        record_rule_usage(project.pronunciation_rules, applied_ids)
-    )
-    utterance.utterance_rules = list(
-        record_rule_usage(utterance.utterance_rules, applied_ids)
-    )
+    project.pronunciation_rules = list(record_rule_usage(project.pronunciation_rules, applied_ids))
+    utterance.utterance_rules = list(record_rule_usage(utterance.utterance_rules, applied_ids))
     if isinstance(global_rules, list):
         global_rules[:] = record_rule_usage(global_rules, applied_ids)
     utterance.status = "ready"
@@ -1306,9 +1343,7 @@ def generate_utterance(
         voice_resolver=voice_resolver,
     )
     active_cache = cache or TTSCache(controlled_root / "cache" / "tts")
-    current_artifact_matches = _current_artifact_matches(
-        utterance, project_dir, plan.identity
-    )
+    current_artifact_matches = _current_artifact_matches(utterance, project_dir, plan.identity)
     if not force_regenerate and current_artifact_matches:
         attempted_at = utc_now()
         utterance.status = "ready"
@@ -1400,11 +1435,7 @@ def generate_utterance(
             )
     except (KeyboardInterrupt, SystemExit):
         utterance.status = (
-            "ready"
-            if current_artifact_matches
-            else "stale"
-            if previous_had_artifact
-            else "error"
+            "ready" if current_artifact_matches else "stale" if previous_had_artifact else "error"
         )
         utterance.error_message = RECOVERABLE_SYNTHESIS_MESSAGE
         utterance.last_synthesis_attempt = LastSynthesisAttempt(
@@ -1420,11 +1451,7 @@ def generate_utterance(
         raise
     except Exception as exc:
         utterance.status = (
-            "ready"
-            if current_artifact_matches
-            else "stale"
-            if previous_had_artifact
-            else "error"
+            "ready" if current_artifact_matches else "stale" if previous_had_artifact else "error"
         )
         utterance.error_message = str(exc)
         error_code = (
@@ -1474,16 +1501,12 @@ def _sampling_options(values: dict[str, int | float]) -> SamplingOptions | None:
         raise ValueError("Opciones TTS desconocidas: " + ", ".join(unknown))
     return SamplingOptions(
         seed=int(values["seed"]) if "seed" in values else None,
-        max_new_tokens=(
-            int(values["max_new_tokens"]) if "max_new_tokens" in values else None
-        ),
+        max_new_tokens=(int(values["max_new_tokens"]) if "max_new_tokens" in values else None),
         temperature=(float(values["temperature"]) if "temperature" in values else None),
         top_p=float(values["top_p"]) if "top_p" in values else None,
         top_k=int(values["top_k"]) if "top_k" in values else None,
         repetition_penalty=(
-            float(values["repetition_penalty"])
-            if "repetition_penalty" in values
-            else None
+            float(values["repetition_penalty"]) if "repetition_penalty" in values else None
         ),
     )
 
@@ -1522,9 +1545,7 @@ def generate_pending_utterances(
     voice_resolver: VoiceResolver | None = None,
     on_progress: Callable[[BatchSynthesisProgress], None] | None = None,
     persist: Callable[[DialogueProject, Utterance], None] | None = None,
-    operation_runner: Callable[
-        [Utterance, GenerationPaths, Callable[[], Utterance]], Utterance
-    ]
+    operation_runner: Callable[[Utterance, GenerationPaths, Callable[[], Utterance]], Utterance]
     | None = None,
 ) -> BatchSynthesisResult:
     """Generate the initial DRAFT/DIRTY set in dialogue order, one item at a time."""
@@ -1580,9 +1601,7 @@ def generate_pending_utterances(
     try:
         for index, (utterance_id, initial_lifecycle) in enumerate(selected, start=1):
             utterance = next(
-                item
-                for item in project.utterances
-                if item.utterance_id == utterance_id
+                item for item in project.utterances if item.utterance_id == utterance_id
             )
             speaker = project.speaker(utterance.speaker_id)
             start = BatchSynthesisProgress(
@@ -1693,8 +1712,7 @@ def generate_pending_utterances(
                     str(exc),
                 )
                 LOGGER.warning(
-                    "utterance_failure utterance_id=%s speaker_id=%s "
-                    "provider_id=%s error_code=%s",
+                    "utterance_failure utterance_id=%s speaker_id=%s provider_id=%s error_code=%s",
                     utterance_id,
                     speaker.speaker_id,
                     utterance.audio_source_kind,
@@ -1736,76 +1754,65 @@ def generate_pending_utterances(
     )
 
 
+def inspect_utterance_audio(
+    utterance: Utterance,
+    project_dir: Path | None,
+) -> ResolvedDialogueAudio | DialogueAudioIssue:
+    """Resolve the selected normalized WAV using the same rules for every export."""
+    human = utterance.audio_source_kind == "human_recording"
+    if utterance.status != "ready" or (
+        human
+        and (
+            utterance.human_recording is None
+            or utterance.audio_relative_path != utterance.human_recording.normalized_relative_path
+        )
+    ):
+        reason = (
+            "grabación humana normalizada no disponible"
+            if human
+            else "audio pendiente o desactualizado"
+        )
+        return DialogueAudioIssue(utterance.order, reason)
+    if not utterance.audio_relative_path:
+        return DialogueAudioIssue(utterance.order, "no tiene audio seleccionado")
+    if project_dir is None:
+        return DialogueAudioIssue(utterance.order, "el proyecto aún no está guardado")
+    try:
+        path = safe_write_path(project_dir, utterance.audio_relative_path)
+    except ValueError:
+        return DialogueAudioIssue(utterance.order, "la ruta del audio seleccionado no es segura")
+    if not path.is_file():
+        reason = (
+            "falta la grabación humana normalizada"
+            if human
+            else "falta el archivo de audio seleccionado"
+        )
+        return DialogueAudioIssue(utterance.order, reason)
+    try:
+        info = probe_wave(path)
+    except (OSError, RuntimeError, ValueError):
+        return DialogueAudioIssue(utterance.order, "el audio seleccionado no es válido")
+    if not info.is_master_format or not info.frame_count or info.frame_count <= 0:
+        return DialogueAudioIssue(
+            utterance.order, "el audio seleccionado no es un WAV maestro válido"
+        )
+    return ResolvedDialogueAudio(utterance, path, info.frame_count, info.sample_rate)
+
+
 def inspect_dialogue_audio(
     project: DialogueProject,
     project_dir: Path | None,
 ) -> tuple[tuple[ResolvedDialogueAudio, ...], tuple[DialogueAudioIssue, ...]]:
-    """Resolve the same selected WAVs used by every complete-dialogue export."""
-
+    """Resolve the selected WAVs in project order, with an issue for each unavailable WAV."""
     project.validate(require_utterance=True)
     resolved: list[ResolvedDialogueAudio] = []
     issues: list[DialogueAudioIssue] = []
     for utterance in project.utterances:
-        reason: str | None = None
-        if utterance.status != "ready":
-            reason = (
-                "grabación humana normalizada no disponible"
-                if utterance.audio_source_kind == "human_recording"
-                else "audio pendiente o desactualizado"
-            )
-        elif utterance.audio_source_kind == "human_recording" and (
-            utterance.human_recording is None
-            or utterance.audio_relative_path
-            != utterance.human_recording.normalized_relative_path
-        ):
-            reason = "grabación humana normalizada no disponible"
-        elif not utterance.audio_relative_path:
-            reason = "no tiene audio seleccionado"
-        elif project_dir is None:
-            reason = "el proyecto aún no está guardado"
-
-        if reason is not None:
-            issues.append(DialogueAudioIssue(utterance.order, reason))
-            continue
-
-        assert project_dir is not None
-        assert utterance.audio_relative_path is not None
-        try:
-            path = safe_write_path(project_dir, utterance.audio_relative_path)
-        except ValueError:
-            issues.append(
-                DialogueAudioIssue(utterance.order, "la ruta del audio seleccionado no es segura")
-            )
-            continue
-        if not path.is_file():
-            reason = (
-                "falta la grabación humana normalizada"
-                if utterance.audio_source_kind == "human_recording"
-                else "falta el archivo de audio seleccionado"
-            )
-            issues.append(DialogueAudioIssue(utterance.order, reason))
-            continue
-        try:
-            info = probe_wave(path)
-        except (OSError, RuntimeError, ValueError):
-            issues.append(DialogueAudioIssue(utterance.order, "el audio seleccionado no es válido"))
-            continue
-        if not info.is_master_format or not info.frame_count or info.frame_count <= 0:
-            issues.append(
-                DialogueAudioIssue(
-                    utterance.order,
-                    "el audio seleccionado no es un WAV maestro válido",
-                )
-            )
-            continue
-        resolved.append(
-            ResolvedDialogueAudio(
-                utterance=utterance,
-                path=path,
-                frame_count=info.frame_count,
-                sample_rate=info.sample_rate,
-            )
-        )
+        result = inspect_utterance_audio(utterance, project_dir)
+        if isinstance(result, DialogueAudioIssue):
+            issues.append(result)
+        else:
+            resolved.append(result)
     return tuple(resolved), tuple(issues)
 
 

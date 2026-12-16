@@ -20,6 +20,7 @@ from .audio import AudioInfo, normalize_audio, probe_audio, probe_wave, sha256_f
 from .models import (
     DialogueProject,
     HumanRecording,
+    SpeakerTTSConfig,
     Utterance,
     UtteranceTTSOverride,
     is_valid_audio_source_kind,
@@ -438,11 +439,14 @@ def set_utterance_audio_source(
     source_kind: str,
     *,
     delete_preserved_recording: bool = False,
+    tts_defaults: SpeakerTTSConfig | None = None,
 ) -> Utterance:
     """Switch source explicitly while preserving a human recording by default."""
 
     if not is_valid_audio_source_kind(source_kind):
         raise HumanRecordingError(f"Origen de audio desconocido: {source_kind}")
+    if tts_defaults is not None and tts_defaults.provider != source_kind:
+        raise HumanRecordingError("La configuración TTS no corresponde al origen seleccionado")
     utterance = _utterance(project, utterance_id)
     previous_kind = utterance.audio_source_kind
     recording = utterance.human_recording
@@ -495,13 +499,16 @@ def set_utterance_audio_source(
             utterance.error_message = None
         else:
             utterance.mark_stale()
-        base = project.speaker(utterance.speaker_id).tts_config
-        utterance.tts_override = (
-            None
-            if source_kind == base.provider
-            else UtteranceTTSOverride(provider=source_kind)  # type: ignore[arg-type]
-        )
-        utterance.audio_source_kind = source_kind  # type: ignore[assignment]
+        override = UtteranceTTSOverride(provider=source_kind)
+        if tts_defaults is not None:
+            override.model_id = tts_defaults.model_id
+            override.voice_id = tts_defaults.voice_id or None
+            override.language = tts_defaults.language
+            override.speed = tts_defaults.speed
+            override.generation_options = dict(tts_defaults.generation_options)
+            override.instruction_text = tts_defaults.instruction_text
+        utterance.tts_override = override
+        utterance.audio_source_kind = source_kind
     utterance.updated_at = utc_now()
     project.touch()
     return utterance
