@@ -13,6 +13,8 @@ dependencies = ["streamlit==1.59.2", "Pillow>=10,<13"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<9", "ruff>=0.12,<1"]
+voice-lab = ["numpy>=1.24,<3", "scipy>=1.11,<2", "praat-parselmouth>=0.4.5,<0.5", "soundfile>=0.12,<1", "pyloudnorm>=0.1.1,<1", "pedalboard>=0.9.15,<1"]
+research = ["librosa>=0.10,<1", "pyworld>=0.3.5,<1", "pyrubberband>=0.4,<1", "ipykernel>=6", "nbformat>=5", "nbclient>=0.10"]
 
 [tool.setuptools.packages.find]
 include = ["dialogue_studio*"]
