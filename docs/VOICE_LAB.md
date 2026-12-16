@@ -213,7 +213,9 @@ Apache-2.0 (85 MiB). Se usan CPU, tres hilos, Whisper en int8 y modelos ya prese
 en caché. Los scripts guardan rutas y texto solo en los informes privados de Música.
 Los vectores se comparan en memoria. `*-scores.json` contiene transcripciones y
 resultados asociados por huella. Las entradas de `ratings/` se crean al registrar
-una escucha. Un índice privado solo funciona junto a sus archivos WAV locales.
+una escucha. Cada voto asocia el orden de presentación y las cinco calificaciones
+a las huellas de las tomas. En los estudios se registra también el caso y se ofrece
+otra frase de la misma voz como referencia de identidad. Un índice privado solo funciona junto a sus archivos WAV locales.
 
 ### Diseño y mediciones
 

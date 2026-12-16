@@ -15,15 +15,17 @@ from scipy import signal
 from ..audio import MASTER_SAMPLE_RATE as FS
 
 MAX_SECONDS = 360
+# Slowest supported tempo plus room, delay and breath. Limit imports separately.
+MAX_RENDERED_SECONDS = 521
 
 
-def read_audio(source: bytes | Path) -> np.ndarray:
+def read_audio(source: bytes | Path, *, limit=MAX_SECONDS) -> np.ndarray:
     """Bound decoding before allocating. A stereo file is downmixed only in memory."""
     with sf.SoundFile(io.BytesIO(source) if isinstance(source, bytes) else source) as f:
         if not 8000 <= f.samplerate <= 192000 or not 1 <= f.channels <= 2:
             raise ValueError("Usa audio mono o estéreo de 8 a 192 kHz")
-        if not 0 < len(f) <= MAX_SECONDS * f.samplerate:
-            raise ValueError(f"Elige una intervención de hasta {MAX_SECONDS} segundos")
+        if not 0 < len(f) <= limit * f.samplerate:
+            raise ValueError(f"Elige una intervención de hasta {limit} segundos")
         x = f.read(always_2d=True).mean(axis=1)
         if not len(x) or not np.isfinite(x).all() or np.max(abs(x)) > 4:
             raise ValueError("PCM vacío o fuera de escala")

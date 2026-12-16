@@ -16,7 +16,16 @@ from ..audio import sha256_file
 from ..models import utc_now
 from ..paths import safe_write_path
 from ..storage import atomic_write_text, deterministic_json
-from .acoustics import Analysis, analyze, loudness, match, read_audio, wav
+from .acoustics import (
+    MAX_RENDERED_SECONDS,
+    Analysis,
+    analyze,
+    loudness,
+    match,
+    peak,
+    read_audio,
+    wav,
+)
 
 AXES = (
     "Naturalidad",
@@ -99,7 +108,7 @@ def chart(a: Analysis, length: float) -> Image.Image:
     return canvas
 
 
-def _ratings(paths, key, order, labels):
+def _ratings(paths, key, order, labels, sources, context):
     with st.form(f"lab-score-{key}"):
         st.caption(
             "Evalúa cada toma de 1 (muy baja) a 5 (muy alta). Usa la voz de referencia "
@@ -123,14 +132,19 @@ def _ratings(paths, key, order, labels):
                 st.warning("Completa los cinco criterios para cada toma.")
             else:
                 data = dict(
-                    pair=key, created=utc_now(), order=[labels[i] for i in order], ratings=scores
+                    pair=key,
+                    created=utc_now(),
+                    order=[labels[i] for i in order],
+                    ratings=scores,
+                    sources=dict(zip(labels, sources, strict=True)),
+                    context=context,
                 )
                 destination = safe_write_path(paths.root, f"voice-lab/ratings/{uuid4().hex}.json")
                 atomic_write_text(destination, deterministic_json(data))
                 st.success(f"Escucha guardada en {destination.name}")
 
 
-def compare(paths, first, second, labels=("Original", "Procesada"), *, blind=False):
+def compare(paths, first, second, labels=("Original", "Procesada"), *, blind=False, context=None):
     """Keep playback gain out of all measurements, downloads and master renders."""
     sources = (first, second)
     hashes = [
@@ -140,7 +154,8 @@ def compare(paths, first, second, labels=("Original", "Procesada"), *, blind=Fal
     pair = st.session_state.get("lab-comparison")
     if pair is None or pair["key"] != key:
         with st.spinner("Midiendo ambas señales…"):
-            x, y = map(read_audio, sources)
+            x = read_audio(first)
+            y = read_audio(second, limit=MAX_RENDERED_SECONDS)
             stats = [analyze(z) for z in (x, y)]
             length = max(s.metrics["duration_s"] for s in stats)
             pair = dict(
@@ -151,7 +166,7 @@ def compare(paths, first, second, labels=("Original", "Procesada"), *, blind=Fal
             )
             try:
                 audio = [wav(z) for z in match(x, y)]
-                levels = [loudness(read_audio(z)) for z in audio]
+                levels = [loudness(read_audio(z, limit=MAX_RENDERED_SECONDS)) for z in audio]
                 if None in levels or abs(levels[0] - levels[1]) > 0.2:
                     raise ValueError("El PCM final excede la tolerancia de 0,2 LU")
                 pair.update(audio=audio, levels=levels)
@@ -161,10 +176,7 @@ def compare(paths, first, second, labels=("Original", "Procesada"), *, blind=Fal
     order = [1, 0] if blind and pair["swap"] else [0, 1]
     st.markdown("#### Escucha A/B")
     if blind:
-        st.caption(
-            "El orden se sortea una vez para este par. Usa la referencia de identidad "
-            "si ya conoces al personaje."
-        )
+        st.caption("El orden se sortea al cargar el par. Evalúa antes de revelar las condiciones.")
     if "error" in pair:
         st.warning(pair["error"])
     else:
@@ -176,7 +188,7 @@ def compare(paths, first, second, labels=("Original", "Procesada"), *, blind=Fal
             col.audio(pair["audio"][i], format="audio/wav")
         st.caption("Ganancia de escucha independiente del archivo procesado. Tolerancia de 0,2 LU.")
         if blind:
-            _ratings(paths, key, order, labels)
+            _ratings(paths, key, order, labels, hashes, context)
             if not st.checkbox("Revelar condiciones y medidas", key=f"lab-reveal-{key}"):
                 return
     for name, col, i in zip("AB", st.columns(2), order, strict=True):
@@ -197,6 +209,37 @@ def compare(paths, first, second, labels=("Original", "Procesada"), *, blind=Fal
     )
 
 
+def _verified_trial(trial):
+    path = Path(trial["path"])
+    if path.suffix != ".wav" or not path.is_file() or sha256_file(path) != trial["sha256"]:
+        raise ValueError("Falta una toma o cambió su huella. Repite el estudio local.")
+    return path
+
+
+def _speaker_id(row):
+    return row.get("model") or row["role"].split(" · ")[0]
+
+
+def _reference(rows, selected):
+    # A different phrase gives a timbre anchor without disclosing which take is dry.
+    candidates = [
+        row["trials"]["A"]
+        for i, row in enumerate(rows)
+        if i != selected and _speaker_id(row) == _speaker_id(rows[selected])
+    ]
+    if not candidates:
+        return None
+    trial = min(candidates, key=lambda t: abs(t.get("metrics", {}).get("duration_s", 5) - 5))
+    x = read_audio(_verified_trial(trial))
+    level = loudness(x)
+    if level is None:
+        return None
+    gain = min(0.88 / peak(x), 10 ** ((-20 - level) / 20))
+    st.caption("Referencia de identidad · otra frase de la misma voz original")
+    st.audio(wav(x * gain), format="audio/wav")
+    return trial["sha256"]
+
+
 def podcast_panel(paths):
     study = st.radio("Estudio", ["Redes neuronales", "Dicción"], horizontal=True)
     file = "podcasts" if study == "Redes neuronales" else "diction"
@@ -205,33 +248,29 @@ def podcast_panel(paths):
         st.info("Ejecuta el estudio local de podcasts descrito en docs/VOICE_LAB.md.")
         return
     rows = json.loads(report.read_text())
+    if not rows:
+        raise ValueError("El informe de escucha está vacío")
     if file == "diction":
-        i = st.selectbox(
+        selected = st.selectbox(
             "Prueba de pronunciación", range(len(rows)), format_func=lambda n: rows[n]["role"]
         )
-        st.write(rows[i]["display"])
-        pair = [Path(rows[i]["trials"][k]["path"]) for k in ("A", "B")]
-        for key, source in zip(("A", "B"), pair, strict=True):
-            if source.suffix != ".wav" or sha256_file(source) != rows[i]["trials"][key]["sha256"]:
-                raise ValueError("Falta una toma de dicción o cambió su huella")
-        compare(paths, *pair, labels=("Lectura 1", "Lectura 2"), blind=True)
-        return
-    selected = st.selectbox(
-        "Fragmento",
-        range(len(rows)),
-        format_func=lambda i: f"{rows[i]['chapter']} · {rows[i]['number']} · {rows[i]['role']}",
-    )
+        st.write(rows[selected]["display"])
+        condition = "B"
+        labels = ("Lectura 1", "Lectura 2")
+    else:
+        selected = st.selectbox(
+            "Fragmento",
+            range(len(rows)),
+            format_func=lambda i: f"{rows[i]['chapter']} · {rows[i]['number']} · {rows[i]['role']}",
+        )
+        st.caption(
+            "B* usa dirección textual y pausas. D* combina esa lectura con DSP. "
+            "E emplea WORLD. Pulsa reproducir en ambas tomas antes de calificar."
+        )
+        condition = st.radio("Comparar con el original", ["B*", "C", "D*", "E"], horizontal=True)
+        labels = ("A", condition)
     row = rows[selected]
-    st.caption(
-        "B* usa dirección textual y pausas. D* combina esa lectura con DSP. "
-        "E emplea WORLD. Pulsa reproducir en ambas tomas antes de calificar."
-    )
-    condition = st.radio("Comparar con el original", ["B*", "C", "D*", "E"], horizontal=True)
-    files = []
-    for key in ("A", condition):
-        trial = row["trials"][key]
-        p = Path(trial["path"])
-        if p.suffix != ".wav" or not p.is_file() or sha256_file(p) != trial["sha256"]:
-            raise ValueError("Falta una toma o cambió su huella. Repite el estudio local.")
-        files.append(p)
-    compare(paths, *files, labels=("A", condition), blind=True)
+    files = [_verified_trial(row["trials"][k]) for k in ("A", condition)]
+    context = {k: row[k] for k in ("chapter", "number", "role", "model") if k in row}
+    context.update(study=file, reference_sha256=_reference(rows, selected))
+    compare(paths, *files, labels=labels, blind=True, context=context)

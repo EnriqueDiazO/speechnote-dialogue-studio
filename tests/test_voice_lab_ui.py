@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -72,10 +73,24 @@ def test_local_blind_panel_and_ratings(tmp_path, monkeypatch):
         wav = tmp_path / f"{hz}.wav"
         sf.write(wav, 0.2 * np.sin(np.arange(48000) * np.pi * hz / 24000), 48000)
         trials[name] = {"path": str(wav), "sha256": sha256_file(wav)}
+    ref = tmp_path / "anchor.wav"
+    sf.write(ref, 0.2 * np.sin(np.arange(48000) * np.pi * 175 / 24000), 48000)
+    anchor = {"path": str(ref), "sha256": sha256_file(ref)}
     folder = paths.root / "voice-lab"
     atomic_write_text(
         folder / "podcasts.json",
-        deterministic_json([dict(chapter="Test", role="Fórmula", number=1, trials=trials)]),
+        deterministic_json(
+            [
+                dict(chapter="Test", role="Fórmula", model="Daniela", number=1, trials=trials),
+                dict(
+                    chapter="Test",
+                    role="Respuesta",
+                    model="Daniela",
+                    number=2,
+                    trials={"A": anchor},
+                ),
+            ]
+        ),
     )
     app = AppTest.from_file("app.py", default_timeout=30).run()
     app.toggle(key="lab-open").set_value(True).run()
@@ -90,3 +105,9 @@ def test_local_blind_panel_and_ratings(tmp_path, monkeypatch):
     _button(app, "Registrar escucha local").click().run()
     assert not app.exception
     assert len(list(folder.glob("ratings/*.json"))) == 1
+    vote = json.loads(next(folder.glob("ratings/*.json")).read_text())
+    assert vote["context"]["number"] == 1
+    assert vote["context"]["reference_sha256"] == anchor["sha256"]
+    assert vote["sources"] == {label: entry["sha256"] for label, entry in trials.items()}
+    assert sorted(vote["order"]) == ["A", "B*"]
+    assert "path" not in vote["context"]
