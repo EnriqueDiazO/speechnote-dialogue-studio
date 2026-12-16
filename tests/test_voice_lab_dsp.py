@@ -90,3 +90,51 @@ def test_downmix_transfer_and_input_limits():
     with pytest.raises(ValueError):
         process(x, Effects(), breath=x[:100])
     assert np.max(abs(read_audio(wav(x)) - x)) < 0.00004
+
+
+def test_processed_video_decoded_audio_and_subtitles(tmp_path):
+    import subprocess
+
+    from dialogue_studio.audio import has_ffmpeg, sha256_file
+    from dialogue_studio.service import build_master
+    from dialogue_studio.srt_export import build_srt
+    from dialogue_studio.video_render import build_dialogue_video
+    from dialogue_studio.voice_lab.takes import select_take
+    from tests.test_video import _project
+
+    if not has_ffmpeg():
+        pytest.skip("FFmpeg no disponible")
+    project, _ = _project(tmp_path)
+    u = project.utterances[0]
+    dry = tmp_path / u.audio_relative_path
+    output = render(tmp_path / "cache", read_audio(dry), Effects(tempo=0.8, pitch=1))
+    select_take(project, tmp_path, u, output, sha256_file(dry), {"tempo": 0.8})
+    u.pause_after_ms = 350
+    wav, info = build_master(project, tmp_path)
+    assert info.duration_seconds == pytest.approx(2.75, abs=0.001)
+    assert "00:00:01,350" in build_srt(project, tmp_path)
+    video = build_dialogue_video(project, tmp_path, wav)
+    data = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(video),
+            "-f",
+            "f32le",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "pipe:1",
+        ],
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    decoded = np.frombuffer(data.stdout, "<f4")
+    expected = read_audio(wav)
+    assert abs(len(decoded) - len(expected)) <= 1024
+    n = min(len(decoded), len(expected))
+    assert np.corrcoef(decoded[:n], expected[:n])[0, 1] > 0.98

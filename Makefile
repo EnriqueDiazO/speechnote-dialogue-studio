@@ -84,3 +84,10 @@ qwen-unload:
 
 qwen-stop:
 	.venv/bin/python -m dialogue_studio.qwen_client stop
+
+.PHONY: voice-lab-install voice-lab-research
+voice-lab-install:
+	.venv/bin/python -m pip install -e '.[voice-lab]'
+
+voice-lab-research:
+	.venv/bin/python -m pip install -e '.[voice-lab,research]'

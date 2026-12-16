@@ -7,6 +7,17 @@ hablante. El texto y el audio permanecen en el equipo. Speech Note se
 controla por la CLI de su Flatpak. Qwen y KittenTTS usan servicios locales aislados que sólo
 escuchan en `127.0.0.1`.
 
+## Voice Lab
+
+Activa **Abrir Voice Lab** bajo el resumen del proyecto. Elige una toma, importa audio
+o genera una lectura con el personaje actual. Prueba las diez actuaciones, compara dos
+versiones a igual sonoridad y selecciona una variante reversible para las exportaciones.
+**Escucha de podcasts** abre los estudios locales de redes neuronales y dicción si existen.
+
+Instala los efectos una vez con `make voice-lab-install` en la misma `.venv`. Para estudiar
+los métodos adicionales y ejecutar los cuadernos usa `make voice-lab-research`.
+Los dos extras son opcionales. Consulta la [guía, dependencias, experimentos y resultados](docs/VOICE_LAB.md).
+
 ## Inicio habitual
 
 ```bash

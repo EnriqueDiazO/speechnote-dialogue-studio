@@ -19,3 +19,8 @@ projects/
 exports/
 /runtime/
 /.runtime/
+.ipynb_checkpoints/
+podcasts.json
+diction.json
+podcasts-scores.json
+diction-scores.json

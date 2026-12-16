@@ -438,6 +438,7 @@ def _apply_project_widget_reset() -> None:
         "description-",
         "pause-",
         "new-speaker-",
+        "lab-",
         "voice-profile-",
         "new-voice-profile-",
         "dialogue-script-",
@@ -5106,6 +5107,20 @@ def main() -> None:
     capabilities = _project_capabilities(project, diagnostics, project_dir)
     _render_sidebar(paths, store, diagnostics, capabilities)
     _render_header(project, capabilities)
+    st.markdown("## Voice Lab")
+    if st.toggle("Abrir Voice Lab", key="lab-open"):
+        try:
+            from .voice_lab.ui import render_lab
+        except ImportError as exc:
+            st.info(f"Instala el extra de Voice Lab con make voice-lab-install. {exc}")
+        else:
+            def save_lab_change():
+                _ensure_saved(store)
+                _reset_artifacts()
+                st.rerun()
+
+            with st.container(border=True):
+                render_lab(paths, project, project_dir, capabilities, save_lab_change)
     _render_qwen_backend(paths, diagnostics)
     _render_recovery(project, store, capabilities)
     st.divider()
