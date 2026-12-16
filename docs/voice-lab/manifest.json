@@ -1,0 +1,64 @@
+{
+  "schema_version": "1.0",
+  "passes": 2,
+  "require_virtualenv": true,
+  "packages": [
+    "numpy",
+    "scipy",
+    "praat-parselmouth",
+    "pedalboard",
+    "soundfile",
+    "pyloudnorm",
+    "ipykernel",
+    "nbformat",
+    "nbclient",
+    "speechnote-dialogue-studio"
+  ],
+  "notebook_globs": [
+    "*.ipynb"
+  ],
+  "script_globs": [
+    "*.py"
+  ],
+  "notebooks": [
+    {
+      "path": "01_fuente_filtro.ipynb",
+      "script_ids": [
+        "control"
+      ],
+      "check_ids": [
+        "control"
+      ],
+      "timeout_seconds": 100
+    },
+    {
+      "path": "02_escucha_y_tiempo.ipynb",
+      "script_ids": [
+        "control"
+      ],
+      "check_ids": [
+        "control"
+      ],
+      "timeout_seconds": 100
+    }
+  ],
+  "scripts": [
+    {
+      "id": "control",
+      "path": "control.py",
+      "cwd": ".",
+      "args": [],
+      "timeout_seconds": 90,
+      "expected_returncode": 0,
+      "stdout_contains": [
+        "Control acústico correcto"
+      ]
+    }
+  ],
+  "commands": [],
+  "resources": [
+    "voz.tex",
+    "podcast_metrics.csv",
+    "voz.pdf"
+  ]
+}

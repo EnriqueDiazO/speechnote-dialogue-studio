@@ -91,3 +91,7 @@ voice-lab-install:
 
 voice-lab-research:
 	.venv/bin/python -m pip install -e '.[voice-lab,research]'
+
+.PHONY: voice-lab-benchmark
+voice-lab-benchmark:
+	PATH="$(CURDIR)/.runtime/voice-lab/usr/bin:$$PATH" .venv/bin/python scripts/voice_lab_benchmark.py

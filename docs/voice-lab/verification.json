@@ -1,0 +1,115 @@
+{
+  "status": "APROBADO",
+  "environment": {
+    "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+    "python_executable": ".venv/bin/python",
+    "python_version": "3.10.12 (main, Dec  2 2026, 15:13:05) [GCC 11.4.0]",
+    "virtualenv": true,
+    "packages": {
+      "numpy": "2.2.6",
+      "scipy": "1.15.3",
+      "praat-parselmouth": "0.4.7",
+      "pedalboard": "0.9.26",
+      "soundfile": "0.14.0",
+      "pyloudnorm": "0.2.0",
+      "ipykernel": "7.3.0",
+      "nbformat": "5.11.1",
+      "nbclient": "0.11.0",
+      "speechnote-dialogue-studio": "0.1.0"
+    }
+  },
+  "notebook_runs": [
+    {
+      "path": "01_fuente_filtro.ipynb",
+      "pass": 1,
+      "kernel": "nuevo",
+      "timeout_seconds": 100,
+      "duration_seconds": 2.05,
+      "markdown_cells": 6,
+      "code_cells": 5,
+      "traceback": "",
+      "status": "APROBADO",
+      "errors": []
+    },
+    {
+      "path": "02_escucha_y_tiempo.ipynb",
+      "pass": 1,
+      "kernel": "nuevo",
+      "timeout_seconds": 100,
+      "duration_seconds": 1.398,
+      "markdown_cells": 7,
+      "code_cells": 6,
+      "traceback": "",
+      "status": "APROBADO",
+      "errors": []
+    },
+    {
+      "path": "01_fuente_filtro.ipynb",
+      "pass": 2,
+      "kernel": "nuevo",
+      "timeout_seconds": 100,
+      "duration_seconds": 1.831,
+      "markdown_cells": 6,
+      "code_cells": 5,
+      "traceback": "",
+      "status": "APROBADO",
+      "errors": []
+    },
+    {
+      "path": "02_escucha_y_tiempo.ipynb",
+      "pass": 2,
+      "kernel": "nuevo",
+      "timeout_seconds": 100,
+      "duration_seconds": 1.607,
+      "markdown_cells": 7,
+      "code_cells": 6,
+      "traceback": "",
+      "status": "APROBADO",
+      "errors": []
+    }
+  ],
+  "runs": [
+    {
+      "id": "control",
+      "pass": 1,
+      "command": [
+        "../../.venv/bin/python",
+        "control.py"
+      ],
+      "cwd": "docs/voice-lab",
+      "timeout_seconds": 90,
+      "returncode": 0,
+      "duration_seconds": 0.655,
+      "stdout": "Control acústico correcto · F0 = 179.60 Hz · duración = 1.000 s\n",
+      "stderr": "",
+      "sqlite": null,
+      "status": "APROBADO",
+      "errors": []
+    },
+    {
+      "id": "control",
+      "pass": 2,
+      "command": [
+        "../../.venv/bin/python",
+        "control.py"
+      ],
+      "cwd": "docs/voice-lab",
+      "timeout_seconds": 90,
+      "returncode": 0,
+      "duration_seconds": 0.611,
+      "stdout": "Control acústico correcto · F0 = 179.60 Hz · duración = 1.000 s\n",
+      "stderr": "",
+      "sqlite": null,
+      "status": "APROBADO",
+      "errors": []
+    }
+  ],
+  "hashes_after": {
+    "01_fuente_filtro.ipynb": "824e6336a9183eac1266b73cc788d79f5a9623a392bf37393ddefcbd69d6faca",
+    "02_escucha_y_tiempo.ipynb": "342102a07ce4b4f4088438125b0c1ae81ea9474659b25f1c7253b8d77d3f3286",
+    "control.py": "acbff41f7531b8af455bf2137804c7c629d23be3117430983a0df616fccd95b7",
+    "podcast_metrics.csv": "8a72b409202ab49751b480f76b97e85d8afae3c1777f5ca9bf6a3f258dcada76",
+    "voz.pdf": "3bc22b8c022d28f46b06635836e2bcfe920e3427793ef7e65bf6c5fde690bead",
+    "voz.tex": "f79f7792b929ea561d50cb82797a992f4591dce434bcde15edef8a04f7a634b9"
+  }
+}

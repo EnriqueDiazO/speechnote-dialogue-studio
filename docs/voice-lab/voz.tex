@@ -1,0 +1,334 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[spanish,es-nodecimaldot,es-noshorthands]{babel}
+\usepackage{lmodern,amsmath,amssymb,booktabs,microtype}
+\usepackage[margin=24mm,headheight=16pt]{geometry}
+\usepackage{tikz,fancyhdr,tcolorbox}
+\usetikzlibrary{arrows.meta,positioning}
+\definecolor{ink}{HTML}{132E42}
+\definecolor{mar}{HTML}{006B66}
+\definecolor{warm}{HTML}{AC481D}
+\usepackage[colorlinks,linkcolor=mar,citecolor=mar,urlcolor=mar,
+ pdftitle={Acústica y dirección de la voz sintética}]{hyperref}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\color{mar}\sffamily\bfseries Voice Lab}
+\fancyhead[R]{\color{ink}\sffamily Procesamiento digital del habla}
+\fancyfoot[L]{\small\sffamily SpeechNote Dialogue Studio}
+\fancyfoot[R]{\small\sffamily\thepage}
+\setlength{\parindent}{0pt}\setlength{\parskip}{6pt}
+\renewcommand{\arraystretch}{1.18}
+\newcommand{\tema}[2]{{\sffamily\bfseries\color{mar}#1}\par
+ {\LARGE\sffamily\bfseries\color{ink}#2\par}\medskip}
+\newcommand{\idea}[1]{\par\smallskip{\large\sffamily\bfseries\color{ink}#1}\par}
+\newtcolorbox{practica}[1]{colback=mar!5,colframe=mar!65!black,
+ coltitle=white,fonttitle=\sffamily\bfseries,title=#1,boxrule=.55pt,arc=2mm}
+\tikzset{bloque/.style={rectangle,rounded corners=3pt,draw=mar,fill=mar!6,
+  align=center,text=ink,font=\small\sffamily,minimum height=12mm,inner sep=5pt},
+  paso/.style={-{Stealth[length=2.5mm]},thick,mar}}
+\begin{document}
+\tema{01 \quad Fuente y filtro}{¿Qué cambia cuando sube la voz?}
+Una estudiante pregunta «¿Cómo se resuelve una red?». El personaje debe reconocerse tanto
+al preguntar como al recapitular. Para diseñar dos lecturas, conviene separar tres decisiones.
+¿Qué palabra recibe el foco? ¿Cómo termina el grupo entonativo? ¿Qué rasgos del timbre
+conviene conservar?
+
+\begin{practica}{Objetivos observables}
+Predice la altura de una señal transformada, distingue periodicidad y resonancia,
+calcula el comienzo de la siguiente intervención y diseña una prueba de escucha
+que controle el nivel de reproducción.
+\end{practica}
+
+\idea{Una primera aproximación}
+Durante una vocal sostenida, los pliegues vocales producen una excitación
+aproximadamente periódica $e[n]$. En un intervalo corto, el tracto vocal se puede
+aproximar por un filtro con respuesta al impulso $h[n]$. La convolución suma
+réplicas retardadas de la excitación. En frecuencia corresponde a un producto
+\[
+ x[n]=(e*h)[n]=\sum_k e[k]h[n-k],\qquad X(\omega)=E(\omega)H(\omega).
+\]
+\begin{center}
+\begin{tikzpicture}[node distance=11mm]
+\node[bloque] (a) {Excitación $e[n]$\\Periodo en muestras};
+\node[bloque,right=of a] (b) {Tracto $h[n]$\\Resonancias};
+\node[bloque,right=of b] (c) {Vocal $x[n]$\\Armónicos filtrados};
+\draw[paso] (a)--(b);\draw[paso] (b)--(c);
+\node[below=3mm of a,font=\small,text=warm] {$F_0=f_s/N_0$};
+\node[below=3mm of b,font=\small,text=warm] {$F_1,F_2,F_3$};
+\node[below=3mm of c,font=\small,text=warm] {$|E|\,|H|$};
+\end{tikzpicture}
+\end{center}
+
+La \textbf{frecuencia fundamental} $F_0$ expresa la tasa de repetición en Hz. La
+\textbf{altura} es una percepción relacionada con esa periodicidad. Un
+\textbf{formante} es una resonancia que contribuye a la forma de la envolvente espectral.
+El máximo más alto de un espectro puede pertenecer al segundo armónico.
+Por ello, leer únicamente ese máximo puede dar un error de octava.
+
+\idea{Control de laboratorio}
+Con $f_s=48\,000$ muestras/s y $N_0=300$, se obtiene $F_0=160$ Hz.
+El control del primer cuaderno combina 50 armónicos con tres resonadores. Cada par de
+polos $r\exp(\pm 2\pi iF/f_s)$ representa una resonancia de frecuencia $F$,
+con $r=\exp(-\pi B/f_s)$ para un ancho de banda aproximado $B$.
+
+\begin{practica}{Antes de ejecutar el cuaderno 1}
+Predice $N_0$ para 200 Hz. Al obtener 240 muestras, mantén los resonadores y compara
+las medianas estimadas de los formantes. Explica por qué cambia la separación de las
+líneas armónicas aunque los polos sean idénticos.
+\end{practica}
+
+\newpage
+\tema{02 \quad Medición}{Cómo leer cinco vistas de una toma}
+La onda revela ataques y silencios. Un espectrograma permite seguir dónde se concentra
+la energía. Los otros tres gráficos estiman periodicidad, nivel local y resonancias.
+Para comparar duraciones, ambos paneles usan el mismo eje temporal.
+
+\idea{De muestras a columnas espectrales}
+La transformada de Fourier de tiempo corto aplica una ventana $w$ de longitud $N$
+en posiciones $mR$. Para la columna $m$ y la frecuencia discreta $k$,
+\[
+ X[m,k]=\sum_{n=0}^{N-1} x[n+mR]w[n]e^{-2\pi i k n/N},\qquad
+ f_k=\frac{kf_s}{N}.
+\]
+El panel reduce la tasa a 16 kHz con filtrado antialias. Con $N=512$ se observan
+32 ms por columna y 31,25 Hz entre frecuencias consecutivas. La resolución efectiva también
+depende de la ventana Hann. Se muestran hasta 1200 columnas. En una explicación
+larga pueden quedar transitorios entre dos ventanas. Acerca el análisis a una sola frase.
+
+\idea{Periodicidad y energía}
+Una señal periódica se parece a su versión desplazada un periodo. Para una trama
+de longitud $N$, una idea básica es buscar máximos de
+$R[\tau]=\sum_{n=0}^{N-1-\tau} x[n]x[n+\tau]$ con $\tau>0$.
+Praat compara candidatos y sigue una trayectoria. El panel usa pasos de 10 ms
+entre 55 y 500 Hz. YIN estudia las diferencias entre muestras desplazadas \cite{yin}.
+La mediana de $F_0$ excluye tramas sordas. Un hueco en la curva puede corresponder
+a una fricativa, a una pausa o a un fallo del estimador.
+
+El nivel eficaz local, referido a amplitud digital unitaria, es
+\[
+ L_{\rm RMS}=20\log_{10}\max\left(10^{-6},
+             \sqrt{\frac1M\sum_{j=1}^{M} x_j^2}\right)\ \mathrm{dBFS}.
+\]
+El piso gráfico evita el logaritmo de cero. El nivel digital depende de la ganancia
+de adquisición. Para obtener presión acústica en pascales haría falta calibración.
+
+\idea{El límite de los puntos de Burg}
+Un modelo autorregresivo aproxima cada muestra mediante sus predecesoras.
+Los polos complejos de $1/(1+\sum_{j=1}^p a_j z^{-j})$ aportan candidatos a
+resonancias. El análisis de Burg de Praat usa aquí un límite de 5500 Hz \cite{burg}.
+Los valores F1--F3 aparecen solo en puntos con $F_0$ detectada.
+
+\begin{practica}{Diagnóstico}
+En la vocal de control los polos se sitúan a 720, 1250 y 2550 Hz. Un segundo punto
+cerca de 928 Hz muestra que el ajuste puede introducir resonancias intermedias.
+Verifica las tres bandas en el espectrograma antes de atribuir una diferencia al timbre.
+\end{practica}
+
+\newpage
+\tema{03 \quad Interpretación}{De la intención a una curva de entonación}
+Considera la fórmula $N_2(t-1)$. Una lectura literal puede agrupar «ene sub dos»
+y «de te menos uno». En una explicación se puede desarrollar la idea como
+«la neurona dos en el instante anterior». La primera ayuda a dictar la notación.
+La segunda favorece la interpretación cuando ya se definió el índice temporal.
+
+\idea{La primera decisión ocurre antes del audio}
+Una copia de locución conserva la escritura para los subtítulos. Señala fronteras
+entre grupos completos, revisa la lectura de las siglas y decide si la pregunta
+pide confirmar o explicar. En los proveedores sin instrucciones de estilo, la
+puntuación, las frases separadas y la velocidad admitida son los controles de origen.
+Una pausa añadida se suma a las pausas que ya produzca el motor.
+
+\idea{Control en semitonos}
+Para un desplazamiento de $s$ semitonos, $F'_0=F_0\,2^{s/12}$.
+Por tanto $160\,2^{2/12}\simeq179{,}59$ Hz. Para la curva variable se interpola
+linealmente un desplazamiento $d(u)$ entre inicio, foco $u_f$ y final. El tiempo
+$u\in[0,1]$ va de la primera a la última trama sonora.
+\begin{center}
+\begin{tikzpicture}[x=11cm,y=.62cm]
+\draw[->,ink] (0,-1.55)--(0,2.55) node[above]{\small Semitonos};
+\draw[->,ink] (0,0)--(1.08,0) node[right]{$u$};
+\draw[dashed,gray] (.6,-1.5)--(.6,2);
+\draw[very thick,mar] (0,0)--(.6,-.4)--(1,2);
+\draw[very thick,warm] (0,0)--(.6,.8)--(1,-1);
+\foreach \v in {-1,1,2} \node[left] at (0,\v) {\small \v};
+\node[below] at (.6,-1.45) {\small Foco $u_f=0{,}6$};
+\node[above,mar] at (.88,1.55) {\small Ascenso};
+\node[below,warm] at (.93,-.97) {\small Descenso};
+\end{tikzpicture}
+\end{center}
+Ambas curvas son hipótesis para ensayar sobre una frase. El contexto y la variedad
+lingüística influyen en la cadencia. La resíntesis por solapamiento y suma
+recoloca ventanas sincronizadas con los pulsos de la voz \cite{psola,praat}.
+Un error de octava puede introducir saltos. Revisa consonantes y enlaces.
+
+\idea{Transferencia acotada}
+Centra cada contorno en su mediana sonora $m$ mediante
+$c(u)=12\log_2(F_0(u)/m)$. Con una guía de la misma frase se añade a $d(u)$
+la cantidad $\operatorname{clip}((c_g(u)-c_x(u))/2,-3,3)$.
+Esta interpolación relativa puede desalinear sílabas si cambia la dicción.
+WORLD permite un control alternativo de $F_0$, envolvente y aperiodicidad \cite{world}.
+
+\begin{practica}{Ensayo}
+Graba dos lecturas de una misma pregunta con focos distintos. Marca la palabra tónica
+en cada una. Si el máximo cae en otra sílaba al transferir la curva, acorta el fragmento
+y vuelve a medir antes de cambiar el intervalo tonal.
+\end{practica}
+
+\newpage
+\tema{04 \quad Producción}{Qué introduce cada etapa de la cadena}
+La pregunta experimental determina el orden. Primero conserva una lectura seca.
+Para saber qué hace una capa, escúchala con ganancia cero y luego con el valor elegido,
+manteniendo fijas las demás etapas y el nivel de escucha.
+
+\begin{center}
+\begin{tikzpicture}[node distance=6mm]
+\node[bloque] (a) {Voz seca};
+\node[bloque,right=of a] (b) {Prosodia\\y énfasis};
+\node[bloque,right=of b] (c) {Sibilancia\\EQ y dinámica};
+\node[bloque,right=of c] (d) {Suma};
+\node[bloque,right=of d] (e) {Sala y nivel};
+\node[bloque,below=of b] (f) {Copia con\\tono propio};
+\node[bloque,below=of c] (g) {Retardo y\\ganancia};
+\draw[paso] (a)--(b);\draw[paso] (b)--(c);\draw[paso] (c)--(d);\draw[paso] (d)--(e);
+\draw[paso] (a)|-(f);\draw[paso] (f)--(g);\draw[paso] (g)-|(d);
+\end{tikzpicture}
+\end{center}
+La rama inferior parte de la fuente. Si se bajan dos semitonos en la principal
+y cuatro en la copia, las dos quedan separadas por dos semitonos. La respiración
+opcional se inserta antes del conjunto, con entrada y salida suaves.
+
+\idea{Nivel y consonantes}
+El énfasis multiplica por $10^{g(t)/20}$, con $g$ una campana de ganancia
+en decibelios. La reducción de sibilancia estima la razón entre la energía de 5 a
+10,5 kHz y la energía total en ventanas de 12 ms. Al crecer esa razón atenúa
+la banda filtrada. Una reducción excesiva debilita consonantes que distinguen palabras.
+La ecualización ajusta graves, presencia y brillo alrededor de 250, 2000 y 4000 Hz.
+
+Un compresor ideal con umbral $T$ y razón $r$ deja sin cambio niveles $L\le T$.
+Por encima del umbral entrega $T+(L-T)/r$. Con $T=-20$ dBFS, $r=2$ y
+$L=-12$ dBFS se obtienen $-16$ dBFS en régimen estable. Los tiempos de ataque
+y liberación suavizan esa regla en el procesador real.
+
+\idea{Espacio, retardo y resonancias artificiales}
+Con una copia idéntica $y[n]=x[n]+a x[n-D]$, la respuesta al cuadrado es
+\[
+ |H(e^{i\omega})|^2=1+a^2+2a\cos(\omega D).
+\]
+Los máximos se separan $f_s/D$ Hz. Para 31 ms se obtienen 1488 muestras a
+48 kHz y una separación de 32,26 Hz. Cambiar el tono de la copia altera ese patrón.
+La sala usa convolución con reflexiones tempranas y una respuesta difusa fija que
+decae como $10^{-3t/T}$. A $T$ la envolvente cae 60 dB. El corte de la cola
+limita la duración efectiva.
+
+\begin{practica}{Prueba de inteligibilidad}
+Escucha una frase con varias eses. Anota cuándo una consonante pierde nitidez.
+Compara primero con sala y capa desactivadas, luego añade una etapa por vez.
+Conserva el ajuste menor que resuelva un problema audible.
+\end{practica}
+
+\newpage
+\tema{05 \quad Evaluación}{Comparaciones que permiten tomar decisiones}
+La sonoridad integrada estima el nivel percibido de un programa mediante ponderación K
+y selección de bloques por umbrales \cite{itu}. Para cada archivo $i$ de sonoridad $L_i$
+y pico interpolado $p_i$ se calcula una ganancia hacia un objetivo $L_\star$ y una
+atenuación común de protección
+\[
+ g_i=10^{(L_\star-L_i)/20},\qquad
+ q=\min\left(1,\frac{0{,}88}{\max_i(g_i p_i)}\right),\qquad
+ y_i[n]=qg_i x_i[n].
+\]
+Si A mide $-16$ LUFS y B mide $-22$ LUFS, para $-20$ LUFS las ganancias
+previas al techo son 0,631 y 1,259. El panel comprueba la diferencia tras cuantizar
+a PCM. Un silencio bajo el umbral impide estimar la ganancia. Un clip menor
+que 400 ms requiere relleno para medir y merece una escucha contextual.
+
+\idea{El reloj común}
+La toma $i$ empieza en la muestra $s_i$, contiene $N_i$ muestras y va seguida de
+$P_i$ milisegundos de pausa. Con $s_1=0$ se tiene
+\[
+ s_{i+1}=s_i+N_i+\operatorname{round}(f_sP_i/1000).
+\]
+La marca SRT se obtiene redondeando $1000s_i/f_s$. En vídeo a $v$ cuadros/s
+se redondea $vs_i/f_s$. Usar fronteras absolutas evita acumular errores.
+En el cuaderno 2, una toma de 1,2 s a velocidad $1{,}2$ y una pausa de 350 ms
+sitúan la siguiente entrada en la muestra 64800.
+
+\idea{Leer la evidencia del estudio}
+Se emparejaron seis turnos por voz y contenido. B* dirige la lectura por texto y
+pausas. C aplica procesamiento al original. D* procesa B*. E amplía con WORLD
+la distancia tonal a la mediana. La tabla usa 201 palabras de referencia.
+\begin{center}
+\begin{tabular}{lrrrrr}
+\toprule
+Medida & A & B* & C & D* & E\\
+\midrule
+Ediciones automáticas &26&23&24&25&26\\
+Coseno medio respecto de A &1,000&0,916&0,917&0,860&0,927\\
+\bottomrule
+\end{tabular}
+\end{center}
+La tasa de error de palabras es $(S+D+I)/N$ para sustituciones, borrados,
+inserciones y palabras de referencia. La transcripción puede escribir un número
+con cifras. El coseno $a^\top b/(\|a\|\|b\|)$ compara representaciones acústicas
+y depende de la duración. La comparación de A consigo misma sirve de control.
+Ninguna de esas medidas estima directamente naturalidad.
+
+\begin{practica}{Decisión razonada}
+Elige dos condiciones del mismo turno. Identifica qué cambió y qué mantuviste fijo.
+Una diferencia de tres ediciones entre A y B* en esta muestra pequeña es
+una razón para escuchar los pasajes dudosos. Explica qué evidencia pedirías antes
+de proponer una producción completa.
+\end{practica}
+
+\newpage
+\tema{06 \quad Práctica integradora}{Protocolo de escucha y lecturas}
+Formula una hipótesis antes de escuchar. Por ejemplo, separar la fórmula de su
+explicación podría facilitar la transcripción sin alterar la identidad percibida.
+Define como unidad de análisis una pareja de lecturas del mismo hablante y turno.
+
+\begin{enumerate}
+\item Selecciona una pregunta, una fórmula y una explicación. Conserva la referencia
+de voz, ajusta una vez el monitor y oculta el orden de cada pareja.
+\item Transcribe las palabras críticas antes de ver el guion. Anota el instante de
+cualquier corte, siseo, salto tonal, repetición o eco que interfiera.
+\item Puntúa de 1 a 5 por separado naturalidad, inteligibilidad, expresividad apropiada,
+conservación de identidad y ausencia de artefactos. El 1 indica desempeño muy bajo
+y el 5 muy alto. Admite empates.
+\item Repite con varios oyentes independientes. Equilibra el orden de presentación.
+Registra qué oyente anónimo evaluó cada par y qué referencia utilizó. El formulario
+local guarda el orden y los votos. El protocolo de participantes se lleva aparte.
+\item Resume la mediana y el rango de las diferencias emparejadas por criterio.
+Distingue entre turnos, hablantes y oyentes. Reproducir cinco veces el mismo audio
+aporta una medida de repetibilidad de una persona.
+\end{enumerate}
+
+\textbf{Criterio de producción.} Si una variante obtiene mejor valoración expresiva
+pero induce errores en $N_2(t-1)$, corrige primero la locución y vuelve a comparar.
+La evaluación propuesta es exploratoria. Para estudios formales consulta los
+métodos de escucha de la UIT \cite{listen}.
+
+\begingroup
+\small
+\renewcommand{\refname}{Referencias y recursos}
+\begin{thebibliography}{9}
+\setlength{\itemsep}{2pt}
+\bibitem{yin} A. de Cheveigné y H. Kawahara (2002).
+\href{https://doi.org/10.1121/1.1458024}{YIN, a fundamental frequency estimator for speech and music}.
+\emph{JASA}, 111, 1917--1930.
+\bibitem{burg} P. Boersma y D. Weenink.
+\href{https://www.fon.hum.uva.nl/praat/manual/Sound__To_Formant__burg____.html}{Análisis de formantes con Burg}.
+Manual de Praat.
+\bibitem{psola} E. Moulines y F. Charpentier (1990).
+\href{https://doi.org/10.1016/0167-6393(90)90021-Z}{Pitch-synchronous waveform processing techniques for text-to-speech synthesis using diphones}.
+\emph{Speech Communication}, 9, 453--467.
+\bibitem{praat} Y. Jadoul, B. Thompson y B. de Boer (2018).
+\href{https://doi.org/10.1016/j.wocn.2018.07.001}{Introducing Parselmouth, a Python interface to Praat}.
+\emph{Journal of Phonetics}, 71, 1--15.
+\bibitem{world} M. Morise, F. Yokomori y K. Ozawa (2016).
+\href{https://doi.org/10.1587/transinf.2015EDP7457}{WORLD, a vocoder-based high-quality speech synthesis system for real-time applications}.
+\emph{IEICE Trans. Inf. Syst.}, E99.D, 1877--1884.
+\bibitem{itu} UIT-R. \href{https://www.itu.int/rec/R-REC-BS.1770/en}{BS.1770. Medida de sonoridad y pico verdadero}.
+\bibitem{listen} UIT-T. \href{https://www.itu.int/rec/T-REC-P.800/en}{P.800. Métodos de evaluación subjetiva}.
+\end{thebibliography}
+\endgroup
+\end{document}

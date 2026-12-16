@@ -124,12 +124,23 @@ intervenciones.
 La aplicación conserva tomas anteriores al regenerar y calcula SHA-256 de cada segmento y de los
 exports. El MP3 opcional usa `libmp3lame`, 192 kbps, 48000 Hz y mono.
 
+## Variantes de Voice Lab
+
+El esquema 4 admite tres extensiones opcionales. El perfil de voz puede tener
+[`lab`](VOICE_LAB.md). Cada intervención puede fijar `pause_after_ms` de 0 a
+5000 ms y seleccionar una toma `lab_take`. Ésta registra `source_sha256`,
+`sha256`, `frames` y `recipe`. El archivo activo se resuelve desde la huella
+en `audio/voice-lab/`. La ruta original, estado y procedencia de síntesis
+siguen refiriéndose a la fuente seca. Los lectores antiguos pueden reproducir
+esa fuente con las pausas globales. Para editar y conservar las extensiones usa
+una versión de Studio con Voice Lab.
+
 ## Subtítulos SRT
 
 La exportación SRT produce un cue por intervención, en el orden del proyecto. Cada cue incluye el
 índice SubRip, `[Intervención N]`, el nombre del hablante y el texto escrito. Los timestamps se
-calculan con los frames del WAV final seleccionado para cada intervención y con `pause_ms`, igual
-que el diálogo maestro. Por ello una grabación humana activa gobierna la duración en lugar de una
+calculan con los frames del WAV final seleccionado para cada intervención y con `pause_after_ms`
+o, si falta, `pause_ms`, igual que el diálogo maestro. Por ello una grabación humana activa gobierna la duración en lugar de una
 toma TTS conservada.
 
 Si falta cualquier WAV activo, está desactualizado o no tiene el formato maestro, la aplicación

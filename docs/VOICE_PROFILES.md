@@ -106,3 +106,11 @@ nombre, ni los traits, ni la fuente del resolver entran en `SynthesisIdentity`. 
 
 Las grabaciones humanas no se resuelven ni sintetizan. Asignar o editar un perfil del hablante no
 reemplaza su archivo, no lo mete en la caché TTS y conserva el lifecycle `HUMAN`.
+
+## Dirección en Voice Lab
+
+El campo opcional `lab` conserva la actuación activa, un diccionario de lecturas y
+las indicaciones, velocidad relativa, separación de frases y efectos editados para
+cada estilo. Se usa en la vista de laboratorio. El audio vigente cambia al seleccionar
+una variante o generar otra toma. La [guía de Voice Lab](VOICE_LAB.md) detalla la
+exportación de perfiles y el intercambio con la receta de El Archivista.
